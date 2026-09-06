@@ -6,7 +6,8 @@
   import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte'
   import ErrorMessage from '$lib/components/common/ErrorMessage.svelte'
   import MarkdownContent from '$lib/components/common/MarkdownContent.svelte'
-  import { getVaultError, vaultService } from '$lib/services/vaultService.js'
+  import VaultNotConfigured from '$lib/components/vault/VaultNotConfigured.svelte'
+  import { getVaultError, isVaultNotConfigured, vaultService } from '$lib/services/vaultService.js'
   import { convertWikilinks } from '$lib/utils/wikilink.js'
 
   let thread = $state(/** @type {any} */ (null))
@@ -15,6 +16,7 @@
   let deleting = $state(false)
   let confirmOpen = $state(false)
   let error = $state('')
+  let notConfigured = $state(false)
   let transcript = $state(/** @type {HTMLElement | null} */ (null))
   const threadId = $derived(page.params.id)
 
@@ -22,7 +24,7 @@
     try {
       thread = await vaultService.getThread(threadId)
     } catch (reason) {
-      error = getVaultError(reason, '相談を読み込めませんでした。')
+      handleError(reason, '相談を読み込めませんでした。')
     }
   })
   async function scrollToBottom() {
@@ -71,7 +73,10 @@
         },
       })
     } catch (reason) {
-      if (!error) error = getVaultError(reason, '回答を取得できませんでした。')
+      if (isVaultNotConfigured(reason)) {
+        notConfigured = true
+        error = ''
+      } else if (!error) error = getVaultError(reason, '回答を取得できませんでした。')
     } finally {
       updateAssistant({ streaming: false, content: assistantContent, sources: assistantSources })
       streaming = false
@@ -90,9 +95,13 @@
       await vaultService.deleteThread(threadId)
       await goto('/chat')
     } catch (reason) {
-      error = getVaultError(reason, '相談を削除できませんでした。')
+      handleError(reason, '相談を削除できませんでした。')
       deleting = false
     }
+  }
+  function handleError(reason, fallback) {
+    if (isVaultNotConfigured(reason)) notConfigured = true
+    else error = getVaultError(reason, fallback)
   }
 </script>
 
@@ -106,6 +115,7 @@
     </div>
     <button class="delete" type="button" onclick={() => (confirmOpen = true)}>削除</button>
   </header>
+  {#if notConfigured}<VaultNotConfigured />{/if}
   <ErrorMessage bind:error />
   <section class="transcript" bind:this={transcript} aria-label="会話">
     {#if !thread}<p class="loading">読み込み中…</p>{:else if !thread.messages.length}<div

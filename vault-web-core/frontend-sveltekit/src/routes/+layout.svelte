@@ -9,7 +9,7 @@
   import { onMount } from 'svelte'
   import type { Snippet } from 'svelte'
   import DeletionBanner from '$lib/components/common/DeletionBanner.svelte'
-  import { vaultService } from '$lib/services/vaultService.js'
+  import { isVaultNotConfigured, vaultService } from '$lib/services/vaultService.js'
 
   let { children }: { children: Snippet } = $props()
 
@@ -19,6 +19,7 @@
   let syncing = $state(false)
   let syncToast = $state('')
   let syncToastType = $state('success')
+  let syncNeedsConfig = $state(false)
   let syncToastTimer: ReturnType<typeof setTimeout> | undefined
   const isNativeApp = isCapacitorApp()
   // トップページ（非ログインLP）は OGP/SEO のため、認証初期化を待たず
@@ -123,6 +124,7 @@
   function showToast(message: string, type = 'success') {
     syncToast = message
     syncToastType = type
+    syncNeedsConfig = false
     clearTimeout(syncToastTimer)
     syncToastTimer = setTimeout(() => (syncToast = ''), 3500)
   }
@@ -134,7 +136,10 @@
       const result = await vaultService.sync()
       showToast(`同期しました（変更 ${result.changed} 件・索引 ${result.indexed} 件）`)
     } catch (error: any) {
-      if (error?.response?.status === 409) showToast('同期中です', 'info')
+      if (isVaultNotConfigured(error)) {
+        showToast(t($uiLocale, 'vaultSettings.notConfigured'), 'error')
+        syncNeedsConfig = true
+      } else if (error?.response?.status === 409) showToast('同期中です', 'info')
       else showToast(error?.response?.data?.detail || '同期に失敗しました', 'error')
     } finally {
       syncing = false
@@ -292,6 +297,22 @@
                         </svg>
                         {t($uiLocale, 'nav.account')}
                       </a>
+                      <a href="/settings/vault" class="dropdown-item">
+                        <svg
+                          class="dropdown-icon"
+                          viewBox="0 0 24 24"
+                          fill="none"
+                          stroke="currentColor"
+                        >
+                          <path
+                            stroke-linecap="round"
+                            stroke-linejoin="round"
+                            stroke-width="2"
+                            d="M12 6V4m0 16v-2m6-6h2M4 12h2m10.24-4.24 1.42-1.42M6.34 17.66l1.42-1.42m8.48 0 1.42 1.42M6.34 6.34l1.42 1.42M15 12a3 3 0 11-6 0 3 3 0 016 0z"
+                          />
+                        </svg>
+                        {t($uiLocale, 'vaultSettings.navLabel')}
+                      </a>
                       <div class="dropdown-divider"></div>
                       <button onclick={handleLogout} class="dropdown-item logout-item">
                         <svg
@@ -445,6 +466,10 @@
                 </svg>
                 {t($uiLocale, 'nav.account')}
               </a>
+              <a href="/settings/vault" class="mobile-nav-link" onclick={closeMobileMenu}>
+                <span class="mobile-nav-icon" aria-hidden="true">⚙</span>
+                {t($uiLocale, 'vaultSettings.navLabel')}
+              </a>
               <button onclick={handleLogout} class="mobile-nav-link mobile-logout">
                 <svg class="mobile-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
                   <path
@@ -461,7 +486,12 @@
         </div>
       {/if}
       {#if syncToast}
-        <div class="sync-toast {syncToastType}" role="status">{syncToast}</div>
+        <div class="sync-toast {syncToastType}" role="status">
+          {syncToast}
+          {#if syncNeedsConfig}<a href="/settings/vault">
+              {t($uiLocale, 'vaultSettings.openSettings')}
+            </a>{/if}
+        </div>
       {/if}
     {/if}
 
@@ -639,6 +669,11 @@
   }
   .sync-toast.error {
     background: #b91c1c;
+  }
+  .sync-toast a {
+    margin-left: 0.5rem;
+    color: white;
+    font-weight: 700;
   }
 
   /* User Menu */

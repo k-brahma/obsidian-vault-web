@@ -16,6 +16,26 @@ export const vaultService = {
     return (await api.get(`${base}/status/`)).data
   },
 
+  async getConfig() {
+    return (await api.get(`${base}/config/`)).data
+  },
+
+  async updateConfig(config) {
+    return (await api.put(`${base}/config/`, config)).data
+  },
+
+  async generateDeployKey() {
+    return (await api.post(`${base}/config/deploy-key/`)).data
+  },
+
+  async testConfig() {
+    return (await api.post(`${base}/config/test/`)).data
+  },
+
+  async deleteConfig() {
+    await api.delete(`${base}/config/`)
+  },
+
   async sync() {
     return (await api.post(`${base}/sync/`)).data
   },
@@ -75,7 +95,11 @@ export const vaultService = {
         } catch {
           // JSON でないエラー応答はステータスを使う
         }
-        throw new Error(detail)
+        const requestError = Object.assign(new Error(detail), {
+          status: response.status,
+          detail,
+        })
+        throw requestError
       }
 
       if (!response.body) throw new Error('ストリームを開始できませんでした。')
@@ -128,6 +152,12 @@ export const vaultService = {
 
 export function getVaultError(error, fallback = '処理に失敗しました。') {
   return error?.response?.data?.detail || error?.message || fallback
+}
+
+export function isVaultNotConfigured(error) {
+  const status = error?.response?.status ?? error?.status
+  const detail = error?.response?.data?.detail ?? error?.detail ?? error?.message
+  return status === 409 && detail === 'vault not configured'
 }
 
 export default vaultService

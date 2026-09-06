@@ -220,6 +220,27 @@ export async function setupAuthenticatedApi(page, context, apiHandler, options =
       return
     }
 
+    if (/^\/api\/vault\/status\/?$/.test(path)) {
+      await route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({
+          branch: 'main',
+          head_commit: null,
+          head_committed_at: null,
+          last_synced_at: null,
+          last_indexed_at: null,
+          note_count: 0,
+          chunk_count: 0,
+          embedding_enabled: false,
+          github_repo_url: null,
+          configured: true,
+          ...options.vaultStatus,
+        }),
+      })
+      return
+    }
+
     if (apiHandler) {
       await apiHandler(route)
       return

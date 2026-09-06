@@ -4,14 +4,16 @@
   import { onMount } from 'svelte'
   import ErrorMessage from '$lib/components/common/ErrorMessage.svelte'
   import NoteView from '$lib/components/vault/NoteView.svelte'
+  import VaultNotConfigured from '$lib/components/vault/VaultNotConfigured.svelte'
   import VaultTree from '$lib/components/vault/VaultTree.svelte'
-  import { getVaultError, vaultService } from '$lib/services/vaultService.js'
+  import { getVaultError, isVaultNotConfigured, vaultService } from '$lib/services/vaultService.js'
 
   let tree = $state(/** @type {any} */ (null))
   let note = $state(/** @type {any} */ (null))
   let loadingTree = $state(true)
   let loadingNote = $state(false)
   let error = $state('')
+  let notConfigured = $state(false)
 
   onMount(async () => {
     try {
@@ -19,7 +21,7 @@
       const initialPath = page.url.searchParams.get('path')
       if (initialPath) await selectNote(initialPath, false)
     } catch (reason) {
-      error = getVaultError(reason, 'ノート一覧を読み込めませんでした。')
+      handleError(reason, 'ノート一覧を読み込めませんでした。')
     } finally {
       loadingTree = false
     }
@@ -36,7 +38,7 @@
           noScroll: true,
         })
     } catch (reason) {
-      error = getVaultError(reason, 'ノートを読み込めませんでした。')
+      handleError(reason, 'ノートを読み込めませんでした。')
     } finally {
       loadingNote = false
     }
@@ -45,6 +47,11 @@
   async function closeNote() {
     note = null
     await goto('/vault', { replaceState: true, noScroll: true })
+  }
+
+  function handleError(reason, fallback) {
+    if (isVaultNotConfigured(reason)) notConfigured = true
+    else error = getVaultError(reason, fallback)
   }
 </script>
 
@@ -57,6 +64,7 @@
       <h1>ノート</h1>
     </div>
   </header>
+  {#if notConfigured}<VaultNotConfigured />{/if}
   <ErrorMessage bind:error />
   <div class:has-note={note} class="vault-layout">
     <aside class:hidden-mobile={note}>

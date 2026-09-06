@@ -3,12 +3,14 @@
   import { onMount } from 'svelte'
   import ErrorMessage from '$lib/components/common/ErrorMessage.svelte'
   import NoteView from '$lib/components/vault/NoteView.svelte'
-  import { getVaultError, vaultService } from '$lib/services/vaultService.js'
+  import VaultNotConfigured from '$lib/components/vault/VaultNotConfigured.svelte'
+  import { getVaultError, isVaultNotConfigured, vaultService } from '$lib/services/vaultService.js'
 
   let note = $state(/** @type {any} */ (null))
   let loading = $state(true)
   let notFound = $state(false)
   let error = $state('')
+  let notConfigured = $state(false)
 
   onMount(async () => {
     const path = page.url.searchParams.get('path')
@@ -22,7 +24,8 @@
       const resolvedPath = path || (await vaultService.resolve(name)).path
       note = await vaultService.getNote(resolvedPath)
     } catch (reason) {
-      if (reason?.response?.status === 404) notFound = true
+      if (isVaultNotConfigured(reason)) notConfigured = true
+      else if (reason?.response?.status === 404) notFound = true
       else error = getVaultError(reason, 'ノートを読み込めませんでした。')
     } finally {
       loading = false
@@ -32,7 +35,8 @@
 
 <svelte:head><title>{note?.title || 'ノート'} | VaultWeb</title></svelte:head>
 <main class="note-page">
-  {#if loading}<p>読み込み中…</p>{:else if notFound}<section class="not-found">
+  {#if loading}<p>読み込み中…</p>{:else if notConfigured}<VaultNotConfigured
+    />{:else if notFound}<section class="not-found">
       <h1>ノートが見つかりません</h1>
       <p>名前やパスが変更された可能性があります。</p>
       <a href="/search">検索する</a>

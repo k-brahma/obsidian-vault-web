@@ -2,12 +2,14 @@
   import { goto } from '$app/navigation'
   import { onMount } from 'svelte'
   import ErrorMessage from '$lib/components/common/ErrorMessage.svelte'
-  import { getVaultError, vaultService } from '$lib/services/vaultService.js'
+  import VaultNotConfigured from '$lib/components/vault/VaultNotConfigured.svelte'
+  import { getVaultError, isVaultNotConfigured, vaultService } from '$lib/services/vaultService.js'
 
   let threads = $state(/** @type {any[]} */ ([]))
   let loading = $state(true)
   let creating = $state(false)
   let error = $state('')
+  let notConfigured = $state(false)
 
   onMount(load)
   async function load() {
@@ -16,7 +18,7 @@
         (a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime()
       )
     } catch (reason) {
-      error = getVaultError(reason, '相談一覧を読み込めませんでした。')
+      handleError(reason, '相談一覧を読み込めませんでした。')
     } finally {
       loading = false
     }
@@ -29,9 +31,13 @@
       const thread = await vaultService.createThread('')
       await goto(`/chat/${thread.id}`)
     } catch (reason) {
-      error = getVaultError(reason, '新しい相談を作成できませんでした。')
+      handleError(reason, '新しい相談を作成できませんでした。')
       creating = false
     }
+  }
+  function handleError(reason, fallback) {
+    if (isVaultNotConfigured(reason)) notConfigured = true
+    else error = getVaultError(reason, fallback)
   }
   function formatDate(value) {
     return value
@@ -54,6 +60,7 @@
       >{creating ? '作成中…' : '＋ 新しい相談'}</button
     >
   </header>
+  {#if notConfigured}<VaultNotConfigured />{/if}
   <ErrorMessage bind:error />
   {#if loading}<p class="muted">読み込み中…</p>{:else if threads.length}<div class="threads">
       {#each threads as thread (thread.id)}<a href={`/chat/${thread.id}`}

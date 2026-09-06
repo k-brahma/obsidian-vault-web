@@ -1,12 +1,25 @@
 <script>
+  import { onMount } from 'svelte'
   import ErrorMessage from '$lib/components/common/ErrorMessage.svelte'
-  import { getVaultError, vaultService } from '$lib/services/vaultService.js'
+  import VaultNotConfigured from '$lib/components/vault/VaultNotConfigured.svelte'
+  import { t, uiLocale } from '$lib/i18n.js'
+  import { getVaultError, isVaultNotConfigured, vaultService } from '$lib/services/vaultService.js'
 
   let title = $state('')
   let body = $state('')
   let saving = $state(false)
   let error = $state('')
   let saved = $state(/** @type {any} */ (null))
+  let notConfigured = $state(false)
+
+  onMount(async () => {
+    try {
+      const status = await vaultService.getStatus()
+      notConfigured = status.configured === false
+    } catch (reason) {
+      error = getVaultError(reason, t($uiLocale, 'vaultSettings.statusFailed'))
+    }
+  })
 
   async function submit() {
     if (!body.trim() || saving) return
@@ -18,7 +31,8 @@
       title = ''
       body = ''
     } catch (reason) {
-      error = getVaultError(reason, '保存に失敗しました。')
+      if (isVaultNotConfigured(reason)) notConfigured = true
+      else error = getVaultError(reason, '保存に失敗しました。')
     } finally {
       saving = false
     }
@@ -39,6 +53,7 @@
     <p class="eyebrow">Quick capture</p>
     <h1>メモを保存</h1>
     <p class="lead">思いついた内容を Inbox にすばやく残します。</p>
+    {#if notConfigured}<VaultNotConfigured />{/if}
     <ErrorMessage bind:error />
     {#if saved}
       <div class="success" role="status">

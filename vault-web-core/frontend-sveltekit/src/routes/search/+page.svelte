@@ -4,13 +4,15 @@
   import { onMount } from 'svelte'
   import ErrorMessage from '$lib/components/common/ErrorMessage.svelte'
   import SearchField from '$lib/components/common/SearchField.svelte'
-  import { getVaultError, vaultService } from '$lib/services/vaultService.js'
+  import VaultNotConfigured from '$lib/components/vault/VaultNotConfigured.svelte'
+  import { getVaultError, isVaultNotConfigured, vaultService } from '$lib/services/vaultService.js'
 
   let q = $state('')
   let results = $state([])
   let searched = $state(false)
   let loading = $state(false)
   let error = $state('')
+  let notConfigured = $state(false)
 
   onMount(() => {
     q = page.url.searchParams.get('q') || ''
@@ -28,7 +30,8 @@
       results = (await vaultService.search(query, 20)).results || []
       searched = true
     } catch (reason) {
-      error = getVaultError(reason, '検索に失敗しました。')
+      if (isVaultNotConfigured(reason)) notConfigured = true
+      else error = getVaultError(reason, '検索に失敗しました。')
     } finally {
       loading = false
     }
@@ -69,6 +72,7 @@
         >{/snippet}
     </SearchField>
   </section>
+  {#if notConfigured}<VaultNotConfigured />{/if}
   <ErrorMessage bind:error />
   {#if searched}
     <p class="count">{results.length} 件の結果</p>
