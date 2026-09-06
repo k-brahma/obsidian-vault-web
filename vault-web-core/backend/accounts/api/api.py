@@ -689,9 +689,8 @@ def request_password_reset(request, data: PasswordResetRequestSchema):
                 recipient_email=user.email,
             )
 
-            # For development, log to console
+            # トークン入りのリンクはログに残さない（ログ閲覧者がリセットできてしまう）
             logger.info('Password reset email sent to: %s', user.email)
-            logger.info('Reset link: %s', reset_url)
 
         except Exception as e:
             logger.error('Failed to send password reset email: %s', str(e))
