@@ -1,0 +1,16 @@
+{% load tz %}<!DOCTYPE html>
+<html>
+<body>
+  <p>Hello {{ full_name|default:"there" }},</p>
+  <p>We have received your request to delete your VaultWeb account.</p>
+  <p>
+    Your account and its data are scheduled to be permanently deleted on:<br />
+    <strong>{{ deletion_scheduled_for|utc|date:"Y-m-d H:i" }} (UTC)</strong>
+  </p>
+  <p>
+    Until then, you can still sign in. If you change your mind, sign in and cancel
+    the deletion from the warning banner shown at the top of every page.
+  </p>
+  <p>If you did not request this, sign in and cancel the deletion immediately.</p>
+</body>
+</html>

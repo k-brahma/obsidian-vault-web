@@ -1,0 +1,43 @@
+# 共有 nginx-proxy コンテナの背後で動かすための override。
+#
+# このサーバーでは 80/443 を共有の `nginx-proxy` コンテナが占有し、各アプリの
+# コンテナ名へ直接 proxy する。そのため vault-web 自身の nginx は使わず、
+# frontend / backend をアプリ用ネットワーク上に置いて nginx-proxy から見せる。
+#
+# 使い方:
+#   docker compose -f docker-compose.yml -f docker-compose.proxy.yml up -d
+#
+# nginx-proxy 側には別途以下が必要:
+#   - conf.d/vault-web.conf（server_name と proxy_pass）
+#   - docker network connect vault-web_frontend-network nginx-proxy
+#   - docker network connect vault-web_backend-network nginx-proxy
+
+services:
+  # 自前の nginx は使わない（80/443 は共有 nginx-proxy が持つ）
+  nginx:
+    profiles: ['disabled']
+
+  # 単独利用のため定期ジョブ（アカウント削除の purge）は動かさない。
+  # 必要になったら profiles を外す。メモリの限られたサーバーでの節約措置。
+  celery:
+    profiles: ['disabled']
+
+  celery-beat:
+    profiles: ['disabled']
+
+  backend:
+    # 共有 proxy から名前で引けるよう固定名にする
+    container_name: vault-web-backend
+    # メモリの限られたサーバー向けに worker を絞る（既定は 4 workers x 2 threads）
+    command: >
+      sh -c "
+        python manage.py migrate --noinput &&
+        python manage.py collectstatic --noinput &&
+        gunicorn core.wsgi:application --bind 0.0.0.0:8000 --workers 2 --threads 4 --timeout 300
+      "
+
+  frontend:
+    container_name: vault-web-frontend
+
+  redis:
+    command: redis-server --maxmemory 64mb --maxmemory-policy allkeys-lru

@@ -1,0 +1,690 @@
+"""vault の GitHub clone を扱う唯一の入口（``VaultService``）。
+
+API・indexer・管理コマンドはすべてこのクラス経由でファイルシステムと git に
+触る。ここに集約する理由は 2 つ:
+
+- **パスの安全規則を 1 箇所で強制するため**。``..``・絶対パス・symlink・除外
+  ディレクトリの判定を呼び出し側に散らさない。
+- **書き込み経路を 1 本にするため**。Web からの書き込みは ``VAULT_INBOX_DIR``
+  配下への新規ファイル追加だけで、既存ノートの上書き・削除は行わない。
+
+ノート本文はログに出さない（vault の中身をサーバログに残さないため）。
+"""
+
+import fcntl
+import hashlib
+import logging
+import os
+import re
+import shutil
+import subprocess
+import urllib.parse
+from datetime import datetime
+from datetime import timezone as dt_timezone
+from pathlib import Path
+
+import frontmatter
+from django.conf import settings
+from django.utils import timezone
+
+from .models import Note
+
+logger = logging.getLogger('vault')
+
+#: git サブプロセスのタイムアウト（秒）。ネットワーク越しの fetch/push を含む。
+GIT_TIMEOUT = 120
+
+#: Windows / GitHub 双方で安全に扱えないファイル名文字。``-`` に置換する。
+FILENAME_FORBIDDEN_RE = re.compile(r'[/\\:*?"<>|]')
+
+#: 同名ファイルがあったときに付ける連番の上限。
+MAX_FILENAME_ATTEMPTS = 100
+
+
+class VaultError(Exception):
+    """vault 操作の基底例外。"""
+
+
+class VaultPathError(VaultError):
+    """パスが安全規則に反する。API 層で 400 に変換する。"""
+
+
+class VaultBusyError(VaultError):
+    """sync / capture が既に実行中でロックを取れなかった。API 層で 409。"""
+
+
+class VaultGitError(VaultError):
+    """git コマンドが失敗した。API 層で 502。"""
+
+
+class VaultPushError(VaultGitError):
+    """commit はできたが push に失敗した。API 層で 502。
+
+    commit はローカルに残るため、次回の sync / capture の ``pull --rebase`` →
+    ``push`` で再送される。呼び出し側でロールバックしないこと。
+    """
+
+
+def _utc(dt: datetime) -> datetime:
+    """naive datetime を UTC 付きにそろえる。"""
+    if timezone.is_naive(dt):
+        return dt.replace(tzinfo=dt_timezone.utc)
+    return dt.astimezone(dt_timezone.utc)
+
+
+class VaultService:
+    """vault の clone に対する git 操作・読み出し・Inbox 追加をまとめたサービス。"""
+
+    def __init__(self):
+        self.repo_url = settings.VAULT_REPO_URL
+        self.branch = settings.VAULT_BRANCH
+        self.clone_dir = Path(settings.VAULT_CLONE_DIR)
+        self.ssh_key_path = settings.VAULT_SSH_KEY_PATH or ''
+        self.author_name = settings.VAULT_GIT_AUTHOR_NAME
+        self.author_email = settings.VAULT_GIT_AUTHOR_EMAIL
+        self.inbox_dir = settings.VAULT_INBOX_DIR
+        self.exclude_dirs = set(settings.VAULT_INDEX_EXCLUDE_DIRS)
+        self._ssh_command = None
+
+    # ------------------------------------------------------------------
+    # 環境（SSH 鍵・ロック）
+    # ------------------------------------------------------------------
+    @property
+    def work_root(self) -> Path:
+        """clone_dir の親。SSH 鍵のコピーとロックファイルを置く作業領域。"""
+        return self.clone_dir.parent
+
+    def _prepare_ssh_command(self) -> str | None:
+        """Deploy Key を使える形に整えて ``GIT_SSH_COMMAND`` を組み立てる。
+
+        ``VAULT_SSH_KEY_PATH`` は read-only mount かつ Windows ホスト由来のため
+        パーミッションが 0644/0755 になり、ssh が「too open」として拒否する。
+        そこで書き込み可能な作業領域へコピーして 0600 に落としてから使う。
+
+        :return: ``GIT_SSH_COMMAND`` の値。鍵が無ければ ``None``（ローカルの
+            bare リポジトリを相手にするテストではこれで動く）。
+        """
+        if self._ssh_command is not None:
+            return self._ssh_command or None
+
+        source = Path(self.ssh_key_path) if self.ssh_key_path else None
+        if not source or not source.is_file():
+            self._ssh_command = ''
+            return None
+
+        ssh_dir = self.work_root / 'ssh'
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        key_copy = ssh_dir / 'id_key'
+        shutil.copyfile(source, key_copy)
+        os.chmod(key_copy, 0o600)
+        known_hosts = ssh_dir / 'known_hosts'
+
+        self._ssh_command = (
+            f'ssh -i {key_copy} -o IdentitiesOnly=yes '
+            f'-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={known_hosts}'
+        )
+        return self._ssh_command
+
+    def _git_env(self, *, for_commit: bool = False) -> dict:
+        """git サブプロセスに渡す環境変数を作る。
+
+        ``safe.directory`` を環境変数経由で ``*`` にするのは、コンテナ内の
+        volume 所有者が実行ユーザーと異なるときに git が作業ツリーを拒否する
+        のを避けるため（``.gitconfig`` を書かずに済ませる）。
+        """
+        env = os.environ.copy()
+        env['GIT_TERMINAL_PROMPT'] = '0'
+        env['GIT_CONFIG_COUNT'] = '1'
+        env['GIT_CONFIG_KEY_0'] = 'safe.directory'
+        env['GIT_CONFIG_VALUE_0'] = '*'
+
+        ssh_command = self._prepare_ssh_command()
+        if ssh_command:
+            env['GIT_SSH_COMMAND'] = ssh_command
+
+        if for_commit:
+            env['GIT_AUTHOR_NAME'] = self.author_name
+            env['GIT_AUTHOR_EMAIL'] = self.author_email
+            env['GIT_COMMITTER_NAME'] = self.author_name
+            env['GIT_COMMITTER_EMAIL'] = self.author_email
+        return env
+
+    def _run_git(self, args: list[str], *, for_commit: bool = False, check: bool = True, cwd=None):
+        """git を 1 回実行する。``check`` が真で失敗したら :class:`VaultGitError`。"""
+        result = subprocess.run(
+            ['git', *args],
+            cwd=str(cwd or self.clone_dir),
+            env=self._git_env(for_commit=for_commit),
+            capture_output=True,
+            text=True,
+            timeout=GIT_TIMEOUT,
+        )
+        if check and result.returncode != 0:
+            logger.error(
+                'git %s failed (rc=%s): %s', args[0], result.returncode, result.stderr[:500]
+            )
+            raise VaultGitError(f'git {args[0]} failed: {result.stderr.strip()[:300]}')
+        return result
+
+    def lock(self):
+        """sync / capture を直列化する排他ロックを返す（context manager）。"""
+        return _VaultLock(self.work_root / 'vault.lock')
+
+    # ------------------------------------------------------------------
+    # git 操作
+    # ------------------------------------------------------------------
+    def ensure_repo(self) -> bool:
+        """clone がなければ作る。
+
+        :return: 新しく clone したら ``True``、既にあれば ``False``。
+        """
+        if (self.clone_dir / '.git').exists():
+            return False
+        if not self.repo_url:
+            raise VaultGitError('VAULT_REPO_URL is not configured')
+
+        self.clone_dir.parent.mkdir(parents=True, exist_ok=True)
+        logger.info('cloning vault repository into %s', self.clone_dir)
+        self._run_git(
+            [
+                'clone',
+                '--branch',
+                self.branch,
+                '--single-branch',
+                self.repo_url,
+                str(self.clone_dir),
+            ],
+            cwd=self.clone_dir.parent,
+        )
+        return True
+
+    def head_info(self) -> tuple[str | None, datetime | None]:
+        """HEAD の commit sha と committer date を返す。commit が無ければ ``(None, None)``。"""
+        result = self._run_git(['log', '-1', '--format=%H%n%cI'], check=False)
+        if result.returncode != 0:
+            return None, None
+        lines = result.stdout.strip().splitlines()
+        if len(lines) < 2:
+            return None, None
+        try:
+            committed_at = _utc(datetime.fromisoformat(lines[1].strip()))
+        except ValueError:
+            committed_at = None
+        return lines[0].strip(), committed_at
+
+    def _local_ahead(self) -> bool:
+        """ローカルに未 push の commit があるか。"""
+        result = self._run_git(
+            ['rev-list', '--count', f'origin/{self.branch}..HEAD'], check=False
+        )
+        if result.returncode != 0:
+            return False
+        return result.stdout.strip() not in ('', '0')
+
+    def pull(self) -> dict:
+        """リモートの変更を取り込む。
+
+        ``--ff-only`` を優先し、ローカルに未 push commit があって早送りできない
+        場合だけ ``pull --rebase`` にフォールバックする（capture の commit を
+        失わないため）。
+
+        :return: ``{'before': sha, 'after': sha, 'pulled': bool}``
+        """
+        before, _ = self.head_info()
+        self._run_git(['fetch', 'origin', self.branch])
+
+        merge = self._run_git(['merge', '--ff-only', f'origin/{self.branch}'], check=False)
+        if merge.returncode != 0:
+            logger.info('fast-forward not possible; falling back to rebase')
+            self._run_git(['pull', '--rebase', 'origin', self.branch])
+
+        after, _ = self.head_info()
+        return {'before': before, 'after': after, 'pulled': before != after}
+
+    def push_if_ahead(self) -> bool:
+        """未 push commit があれば push する。
+
+        capture の push が失敗したまま残っている場合に、次の sync で自動的に
+        再送するための入口。
+
+        :return: 実際に push したら ``True``。
+        """
+        if not self._local_ahead():
+            return False
+        result = self._run_git(['push', 'origin', self.branch], check=False)
+        if result.returncode != 0:
+            logger.warning('deferred push failed (rc=%s)', result.returncode)
+            return False
+        return True
+
+    def changed_md_paths(
+        self, before: str | None, after: str | None
+    ) -> tuple[list[str], list[str]]:
+        """2 つの commit 間で変更・削除された ``.md`` の相対パスを返す。
+
+        :return: ``(changed_or_added, removed)``。``before`` が無い（初回）場合は
+            差分が取れないので呼び出し側でフルインデックスに切り替えること。
+        """
+        if not before or not after or before == after:
+            return [], []
+
+        result = self._run_git(['diff', '--name-status', before, after], check=False)
+        if result.returncode != 0:
+            return [], []
+
+        changed: list[str] = []
+        removed: list[str] = []
+        for line in result.stdout.splitlines():
+            parts = line.split('\t')
+            if len(parts) < 2:
+                continue
+            status = parts[0]
+            # rename (R100) は「旧パス削除 + 新パス追加」として扱う
+            if status.startswith('R') and len(parts) >= 3:
+                if self._is_indexable(parts[1]):
+                    removed.append(parts[1])
+                if self._is_indexable(parts[2]):
+                    changed.append(parts[2])
+                continue
+            path = parts[-1]
+            if not self._is_indexable(path):
+                continue
+            if status.startswith('D'):
+                removed.append(path)
+            else:
+                changed.append(path)
+        return changed, removed
+
+    # ------------------------------------------------------------------
+    # パス検証と列挙
+    # ------------------------------------------------------------------
+    def _is_excluded_dir(self, parts: tuple[str, ...] | list[str]) -> bool:
+        """パス構成要素が除外対象（ドット始まり / 除外ディレクトリ）か判定する。"""
+        if not parts:
+            return False
+        if parts[0] in self.exclude_dirs:
+            return True
+        return any(part.startswith('.') for part in parts)
+
+    def _is_indexable(self, path: str) -> bool:
+        """インデックス対象の ``.md`` パスか（例外を投げずに判定する軽量版）。"""
+        if not path.endswith('.md'):
+            return False
+        return not self._is_excluded_dir(path.split('/'))
+
+    def validate_path(self, path: str) -> Path:
+        """API から渡された相対パスを検証し、絶対パスに解決する。
+
+        vault の外へ出る読み出し（path traversal）と、除外領域・非 Markdown への
+        アクセスをここで止める。すべての読み出し経路はこの関数を通すこと。
+
+        :param path: vault ルートからの相対パス（区切りは ``/``）。
+        :return: clone 配下に収まることを確認済みの絶対パス。
+        :raises VaultPathError: 安全規則に反する場合。
+        """
+        if not path or not path.strip():
+            raise VaultPathError('path is required')
+
+        raw = path.strip()
+        if '\\' in raw:
+            raise VaultPathError('backslash is not allowed in path')
+        if raw.startswith('/') or (len(raw) > 1 and raw[1] == ':'):
+            raise VaultPathError('absolute path is not allowed')
+        if not raw.endswith('.md'):
+            raise VaultPathError('only .md files are accessible')
+
+        parts = [p for p in raw.split('/') if p != '']
+        if not parts:
+            raise VaultPathError('path is required')
+        if any(p == '..' for p in parts):
+            raise VaultPathError('parent directory reference is not allowed')
+        if self._is_excluded_dir(parts):
+            raise VaultPathError('path is outside the indexed area')
+
+        candidate = self.clone_dir / Path(*parts)
+        if candidate.is_symlink():
+            raise VaultPathError('symlink is not allowed')
+
+        try:
+            resolved = candidate.resolve()
+            root = self.clone_dir.resolve()
+        except OSError as exc:
+            raise VaultPathError('path cannot be resolved') from exc
+
+        if resolved != root and root not in resolved.parents:
+            raise VaultPathError('path escapes the vault root')
+
+        return candidate
+
+    def iter_note_paths(self):
+        """インデックス対象の ``.md`` を相対パスの文字列で列挙する。"""
+        root = self.clone_dir
+        if not root.exists():
+            return
+
+        for dirpath, dirnames, filenames in os.walk(root):
+            rel_dir = Path(dirpath).relative_to(root)
+            rel_parts = [] if rel_dir == Path('.') else list(rel_dir.parts)
+
+            dirnames[:] = [
+                d
+                for d in dirnames
+                if not d.startswith('.')
+                and not (len(rel_parts) == 0 and d in self.exclude_dirs)
+                and not Path(dirpath, d).is_symlink()
+            ]
+            dirnames.sort()
+
+            for filename in sorted(filenames):
+                if not filename.endswith('.md') or filename.startswith('.'):
+                    continue
+                full = Path(dirpath, filename)
+                if full.is_symlink():
+                    continue
+                yield '/'.join([*rel_parts, filename])
+
+    # ------------------------------------------------------------------
+    # 読み出し
+    # ------------------------------------------------------------------
+    def github_url(self, path: str) -> str:
+        """GitHub 上でそのノートを開く URL を組み立てる。"""
+        return settings.VAULT_GITHUB_BLOB_URL.format(
+            branch=self.branch, path=urllib.parse.quote(path)
+        )
+
+    def read_note(self, path: str) -> dict:
+        """ノートを読み、frontmatter と本文に分けて返す。
+
+        frontmatter の YAML が壊れていても例外にせず ``frontmatter={}`` として
+        全文を ``body`` にする（1 ファイルの破損で一覧やインデックスが止まらない
+        ようにするため）。
+
+        :raises VaultPathError: パスが安全規則に反する場合。
+        :raises FileNotFoundError: ファイルが存在しない場合。
+        """
+        full = self.validate_path(path)
+        if not full.is_file():
+            raise FileNotFoundError(path)
+
+        content = full.read_text(encoding='utf-8', errors='replace')
+        try:
+            post = frontmatter.loads(content)
+            meta = dict(post.metadata) if isinstance(post.metadata, dict) else {}
+            body = post.content
+        except Exception:
+            logger.warning('failed to parse frontmatter (path=%s)', path)
+            meta = {}
+            body = content
+
+        stat = full.stat()
+        return {
+            'path': path,
+            'title': self.note_title(path, meta),
+            'content': content,
+            'frontmatter': _jsonable(meta),
+            'body': body,
+            'size': stat.st_size,
+            'modified_at': self.modified_at(path, stat.st_mtime),
+            'content_hash': hashlib.sha256(content.encode('utf-8')).hexdigest(),
+            'github_url': self.github_url(path),
+        }
+
+    def _peek_frontmatter(self, full: Path) -> dict:
+        """ツリー表示用に frontmatter だけを軽く読む。
+
+        先頭の ``---`` ブロックが無ければ読み込まずに諦める。壊れた YAML でも
+        例外にせず空 dict を返す（1 ファイルの破損でツリー全体を落とさない）。
+        """
+        try:
+            with open(full, encoding='utf-8', errors='replace') as fh:
+                if fh.readline().strip() != '---':
+                    return {}
+                lines = []
+                for line in fh:
+                    if line.strip() in ('---', '...'):
+                        break
+                    lines.append(line)
+            post = frontmatter.loads('---\n' + ''.join(lines) + '---\n')
+            return dict(post.metadata) if isinstance(post.metadata, dict) else {}
+        except Exception:
+            return {}
+
+    def note_title(self, path: str, meta: dict | None = None) -> str:
+        """frontmatter の ``title``、無ければファイル名（``.md`` 抜き）を返す。"""
+        if meta:
+            title = meta.get('title')
+            if isinstance(title, str) and title.strip():
+                return title.strip()[:500]
+        return path.rsplit('/', 1)[-1][: -len('.md')]
+
+    def modified_at(self, path: str, fallback_mtime: float | None = None) -> datetime | None:
+        """ノートの更新日時を返す（git の最終 commit 日時、無理なら mtime）。"""
+        result = self._run_git(
+            ['log', '-1', '--format=%cI', '--', path], check=False
+        )
+        if result.returncode == 0 and result.stdout.strip():
+            try:
+                return _utc(datetime.fromisoformat(result.stdout.strip()))
+            except ValueError:
+                pass
+        if fallback_mtime is not None:
+            return datetime.fromtimestamp(fallback_mtime, tz=dt_timezone.utc)
+        return None
+
+    def list_tree(self) -> dict:
+        """API_CONTRACT §2 の形のディレクトリツリーを返す。
+
+        ``.md`` を 1 つも含まないディレクトリは出さない。``children`` は
+        ディレクトリ（名前順）→ ファイル（名前順）の順に並べる。
+        """
+        note_paths = list(self.iter_note_paths())
+        note_meta = {n.path: n for n in _index_lookup(note_paths)}
+
+        root = {'name': '', 'path': '', 'type': 'dir', 'children': []}
+        dir_nodes = {'': root}
+
+        for path in sorted(note_paths):
+            parts = path.split('/')
+            parent_path = ''
+            for depth, part in enumerate(parts[:-1]):
+                current_path = '/'.join(parts[: depth + 1])
+                if current_path not in dir_nodes:
+                    node = {
+                        'name': part,
+                        'path': current_path,
+                        'type': 'dir',
+                        'children': [],
+                    }
+                    dir_nodes[current_path] = node
+                    dir_nodes[parent_path]['children'].append(node)
+                parent_path = current_path
+
+            note = note_meta.get(path)
+            if note is not None:
+                title = note.title
+                size = note.size
+                modified_at = note.modified_at
+            else:
+                # 未インデックスのノート（初回同期前など）はファイルから直接読む
+                full = self.clone_dir / path
+                try:
+                    stat = full.stat()
+                except OSError:
+                    continue
+                title = self.note_title(path, self._peek_frontmatter(full))
+                size = stat.st_size
+                modified_at = datetime.fromtimestamp(stat.st_mtime, tz=dt_timezone.utc)
+
+            dir_nodes[parent_path]['children'].append(
+                {
+                    'name': parts[-1],
+                    'path': path,
+                    'type': 'file',
+                    'title': title,
+                    'size': size,
+                    'modified_at': modified_at,
+                    'github_url': self.github_url(path),
+                }
+            )
+
+        _sort_tree(root)
+        return {'root': root}
+
+    # ------------------------------------------------------------------
+    # 書き込み（Inbox への新規追加のみ）
+    # ------------------------------------------------------------------
+    def build_inbox_filename(self, title: str, now: datetime) -> tuple[str, str]:
+        """Inbox のファイル名（衝突回避前）と使用するタイトルを決める。
+
+        :return: ``(basename_without_extension, effective_title)``
+        """
+        clean = FILENAME_FORBIDDEN_RE.sub('-', (title or '').strip()).strip()
+        clean = clean.replace('\n', ' ').replace('\r', ' ').strip()
+        if not clean:
+            effective = now.strftime('%Y-%m-%d-%H%M-memo')
+            return effective, effective
+        return f'{now.strftime("%Y-%m-%d")}-{clean}', clean
+
+    def create_inbox_note(self, title: str, body: str) -> dict:
+        """``00_Inbox/`` に新規ノートを作り、commit して push する。
+
+        **既存ファイルは絶対に上書きしない**（同名があれば ``-2``, ``-3`` …）。
+        push に失敗した場合も commit はローカルに残し、:class:`VaultPushError` を
+        送出する。次回の sync / capture の ``pull --rebase`` → ``push`` で再送
+        されるため、ここで巻き戻さない。
+
+        :raises VaultPushError: commit まで成功して push が失敗した場合。
+        """
+        now = timezone.localtime()
+        base, effective_title = self.build_inbox_filename(title, now)
+
+        inbox = self.clone_dir / self.inbox_dir
+        inbox.mkdir(parents=True, exist_ok=True)
+
+        rel_path = None
+        for attempt in range(1, MAX_FILENAME_ATTEMPTS + 1):
+            suffix = '' if attempt == 1 else f'-{attempt}'
+            candidate = f'{self.inbox_dir}/{base}{suffix}.md'
+            full = self.clone_dir / candidate
+            if not full.exists():
+                rel_path = candidate
+                break
+        if rel_path is None:
+            raise VaultError('too many notes with the same name')
+
+        content = (
+            '---\n'
+            f'date: {now.strftime("%Y-%m-%d")}\n'
+            'source: vault-web\n'
+            '---\n'
+            '\n'
+            f'# {effective_title}\n'
+            '\n'
+            f'{body or ""}\n'
+        )
+        full = self.clone_dir / rel_path
+        # 排他生成。競合時に既存ファイルを潰さないよう 'x' モードで開く。
+        with open(full, 'x', encoding='utf-8', newline='\n') as fh:
+            fh.write(content)
+
+        self._run_git(['add', '--', rel_path])
+        self._run_git(
+            ['commit', '-m', f'Add inbox note: {effective_title}'], for_commit=True
+        )
+        commit_sha, _ = self.head_info()
+
+        rebase = self._run_git(['pull', '--rebase', 'origin', self.branch], check=False)
+        if rebase.returncode != 0:
+            logger.warning('pull --rebase before push failed (rc=%s)', rebase.returncode)
+
+        push = self._run_git(['push', 'origin', self.branch], check=False)
+        if push.returncode != 0:
+            logger.warning('push failed after commit; commit is kept for retry')
+            raise VaultPushError('failed to push the new note to the remote repository')
+
+        commit_sha, _ = self.head_info()
+        return {
+            'path': rel_path,
+            'title': effective_title,
+            'commit': (commit_sha or '')[:7],
+            'pushed': True,
+            'github_url': self.github_url(rel_path),
+        }
+
+
+class _VaultLock:
+    """``fcntl.flock`` によるプロセス間排他。sync / capture を 1 本に保つ。"""
+
+    def __init__(self, lock_path: Path):
+        self.lock_path = lock_path
+        self._handle = None
+
+    def __enter__(self):
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        self._handle = open(self.lock_path, 'w')
+        try:
+            fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            self._handle.close()
+            self._handle = None
+            raise VaultBusyError('sync already running') from exc
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if self._handle is not None:
+            fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
+            self._handle.close()
+            self._handle = None
+        return False
+
+
+def _jsonable(value):
+    """frontmatter に含まれる date などを JSONField に入る形へ変換する。"""
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, (str, int, float, bool)) or value is None:
+        return value
+    return str(value)
+
+
+def _index_lookup(paths: list[str]):
+    """ツリー表示に使うインデックス済み Note をまとめて引く。
+
+    未インデックスのファイルはファイルシステムから読むフォールバックがあるため、
+    ここで欠けていても構わない。
+    """
+    return Note.objects.filter(path__in=paths).only('path', 'title', 'size', 'modified_at')
+
+
+_service = None
+
+
+def get_vault_service() -> VaultService:
+    """プロセス内で使い回す :class:`VaultService` を返す。
+
+    SSH 鍵のコピーと chmod を毎リクエスト行わないためにシングルトンにしている。
+    設定を差し替えるテストからは :func:`reset_vault_service` で捨てる。
+    """
+    global _service
+    if _service is None:
+        _service = VaultService()
+    return _service
+
+
+def reset_vault_service() -> None:
+    """キャッシュしたサービスを破棄する（設定を変えるテスト用）。"""
+    global _service
+    _service = None
+
+
+def _sort_tree(node: dict) -> None:
+    """``children`` を dir → file、それぞれ名前順に並べ替える（再帰）。"""
+    children = node.get('children')
+    if not children:
+        return
+    children.sort(key=lambda c: (0 if c['type'] == 'dir' else 1, c['name']))
+    for child in children:
+        if child['type'] == 'dir':
+            _sort_tree(child)

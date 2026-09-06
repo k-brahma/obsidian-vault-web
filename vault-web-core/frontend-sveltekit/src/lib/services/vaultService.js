@@ -1,0 +1,133 @@
+import api, { apiFetch } from '$lib/api.js'
+
+const base = '/vault'
+const noop = /** @type {(value: any) => void} */ (() => {})
+
+function query(params) {
+  return { params }
+}
+
+function errorMessage(error) {
+  return error?.response?.data?.detail || error?.message || '通信に失敗しました。'
+}
+
+export const vaultService = {
+  async getStatus() {
+    return (await api.get(`${base}/status/`)).data
+  },
+
+  async sync() {
+    return (await api.post(`${base}/sync/`)).data
+  },
+
+  async getTree() {
+    return (await api.get(`${base}/tree/`)).data
+  },
+
+  async getNote(path) {
+    return (await api.get(`${base}/notes/`, query({ path }))).data
+  },
+
+  async resolve(name) {
+    return (await api.get(`${base}/resolve/`, query({ name }))).data
+  },
+
+  async search(q, limit = 20) {
+    return (await api.get(`${base}/search/`, query({ q, limit }))).data
+  },
+
+  async capture({ title, body }) {
+    return (await api.post(`${base}/capture/`, { title, body })).data
+  },
+
+  async listThreads() {
+    return (await api.get(`${base}/chat/threads/`)).data
+  },
+
+  async createThread(title = '') {
+    return (await api.post(`${base}/chat/threads/`, { title })).data
+  },
+
+  async getThread(id) {
+    return (await api.get(`${base}/chat/threads/${id}/`)).data
+  },
+
+  async deleteThread(id) {
+    await api.delete(`${base}/chat/threads/${id}/`)
+  },
+
+  async streamMessage(
+    threadId,
+    message,
+    { onSources = noop, onDelta = noop, onDone = noop, onError = noop } = {}
+  ) {
+    try {
+      const response = await apiFetch(`${base}/chat/threads/${threadId}/messages/`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ message }),
+      })
+
+      if (!response.ok) {
+        let detail = `HTTP ${response.status}`
+        try {
+          detail = (await response.json()).detail || detail
+        } catch {
+          // JSON でないエラー応答はステータスを使う
+        }
+        throw new Error(detail)
+      }
+
+      if (!response.body) throw new Error('ストリームを開始できませんでした。')
+
+      const reader = response.body.getReader()
+      const decoder = new TextDecoder()
+      let buffer = ''
+      let streamEnded = false
+
+      const consume = (block) => {
+        const data = block
+          .split('\n')
+          .filter((line) => line.startsWith('data:'))
+          .map((line) => line.slice(5).trimStart())
+          .join('\n')
+        if (!data) return
+
+        const event = JSON.parse(data)
+        if (event.sources) onSources(event.sources)
+        if (event.delta) onDelta(event.delta)
+        if (event.done) {
+          streamEnded = true
+          onDone(event)
+        }
+        if (event.error) {
+          streamEnded = true
+          onError(event.error)
+        }
+      }
+
+      while (true) {
+        const { value, done } = await reader.read()
+        buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, '\n')
+        const blocks = buffer.split('\n\n')
+        buffer = blocks.pop() || ''
+        for (const block of blocks) consume(block)
+        if (streamEnded) {
+          await reader.cancel()
+          return
+        }
+        if (done) break
+      }
+      if (buffer.trim()) consume(buffer)
+    } catch (error) {
+      onError(errorMessage(error))
+      throw error
+    }
+  },
+}
+
+export function getVaultError(error, fallback = '処理に失敗しました。') {
+  return error?.response?.data?.detail || error?.message || fallback
+}
+
+export default vaultService

@@ -1,0 +1,598 @@
+"""``/api/vault/`` 各エンドポイントのステータスと応答形状を検証する。
+
+Anthropic / OpenAI は呼ばない（``stream_concierge_reply`` などを monkeypatch）。
+SSE は ``response.streaming_content`` を結合して順序を確認する。
+"""
+
+import json
+
+import pytest
+from django.contrib.auth import get_user_model
+from django.test import Client
+
+from vault import api as vault_api
+from vault.indexer import full_reindex
+from vault.models import ChatMessage, ChatThread, Note
+from vault.services import VaultBusyError, VaultPushError
+
+
+@pytest.fixture
+def client():
+    return Client()
+
+
+@pytest.fixture
+def indexed_vault(service):
+    """clone 済み vault をインデックスした状態にする。"""
+    full_reindex(embed=False)
+    return service
+
+
+def _sse_events(response) -> list[dict]:
+    """SSE レスポンスを結合して data イベントの JSON を順に返す。"""
+    body = b''.join(response.streaming_content).decode('utf-8')
+    return [
+        json.loads(line[len('data: ') :])
+        for line in body.split('\n\n')
+        if line.startswith('data: ')
+    ]
+
+
+class TestVaultApiAuthentication:
+    @pytest.mark.parametrize(
+        'method,path',
+        [
+            ('get', '/api/vault/status/'),
+            ('post', '/api/vault/sync/'),
+            ('get', '/api/vault/tree/'),
+            ('get', '/api/vault/notes/?path=00_Inbox/keep.md'),
+            ('get', '/api/vault/resolve/?name=x'),
+            ('get', '/api/vault/search/?q=x'),
+            ('post', '/api/vault/capture/'),
+            ('get', '/api/vault/chat/threads/'),
+        ],
+    )
+    def test_requires_bearer_token(self, client, db, method, path):
+        """認証なしのアクセスは 401 になることを確認する。"""
+        response = getattr(client, method)(path)
+
+        assert response.status_code == 401
+
+
+class TestVaultApiGetStatus:
+    def test_returns_counts_and_branch(self, client, auth_headers, indexed_vault):
+        """branch とインデックス件数を返すことを確認する。"""
+        response = client.get('/api/vault/status/', **auth_headers)
+
+        data = response.json()
+        assert response.status_code == 200
+        assert data['branch'] == 'main'
+        assert data['note_count'] == Note.objects.count()
+        assert data['embedding_enabled'] is False
+        assert data['github_repo_url'] == 'https://github.com/example/vault'
+
+    def test_reports_null_before_first_sync(self, client, auth_headers, vault_settings):
+        """一度も同期していなければ head_commit などが null であることを確認する。"""
+        data = client.get('/api/vault/status/', **auth_headers).json()
+
+        assert data['head_commit'] is None
+        assert data['last_synced_at'] is None
+
+
+class TestVaultApiSyncVault:
+    def test_returns_sync_result(self, client, auth_headers, service):
+        """同期結果が契約どおりの形で返ることを確認する。"""
+        response = client.post('/api/vault/sync/', **auth_headers)
+
+        data = response.json()
+        assert response.status_code == 200
+        assert set(data) == {
+            'pulled',
+            'head_commit',
+            'changed',
+            'indexed',
+            'removed',
+            'embedded_chunks',
+            'duration_ms',
+        }
+        assert data['indexed'] > 0
+
+    def test_returns_409_while_another_sync_runs(
+        self, client, auth_headers, service, monkeypatch
+    ):
+        """sync が実行中なら 409 を返すことを確認する。"""
+
+        def _busy():
+            raise VaultBusyError('sync already running')
+
+        monkeypatch.setattr(vault_api, 'sync_and_index', lambda *a, **kw: _busy())
+
+        response = client.post('/api/vault/sync/', **auth_headers)
+
+        assert response.status_code == 409
+        assert response.json()['detail'] == 'sync already running'
+
+    def test_returns_409_when_lock_is_actually_held(self, client, auth_headers, service):
+        """実際にロックを保持した状態でも 409 になることを確認する。"""
+        with service.lock():
+            response = client.post('/api/vault/sync/', **auth_headers)
+
+        assert response.status_code == 409
+
+
+class TestVaultApiGetTree:
+    def test_returns_sorted_tree(self, client, auth_headers, indexed_vault):
+        """dir → file、名前順のツリーを返すことを確認する。"""
+        response = client.get('/api/vault/tree/', **auth_headers)
+
+        root = response.json()['root']
+        assert response.status_code == 200
+        assert root['path'] == ''
+        assert [c['name'] for c in root['children']] == ['00_Inbox', '10_Daily', '40_Knowledge']
+
+    def test_excludes_excluded_directories(self, client, auth_headers, indexed_vault):
+        """除外ディレクトリを含めないことを確認する。"""
+        root = client.get('/api/vault/tree/', **auth_headers).json()['root']
+
+        assert 'scripts' not in {c['name'] for c in root['children']}
+
+
+class TestVaultApiGetNote:
+    def test_returns_content_frontmatter_and_body(self, client, auth_headers, indexed_vault):
+        """content / frontmatter / body を分けて返すことを確認する。"""
+        response = client.get(
+            '/api/vault/notes/', {'path': '40_Knowledge/sample.md'}, **auth_headers
+        )
+
+        data = response.json()
+        assert response.status_code == 200
+        assert data['title'] == 'サンプル知識'
+        assert data['frontmatter']['tags'] == ['demo', 'python']
+        assert data['content'].startswith('---')
+        assert data['body'].startswith('# サンプル知識')
+        assert data['github_url'].endswith('?plain=1')
+
+    def test_returns_backlinks_from_the_index(self, client, auth_headers, indexed_vault):
+        """このノートを [[…]] で参照するノートを backlinks に返すことを確認する。"""
+        data = client.get(
+            '/api/vault/notes/', {'path': '40_Knowledge/別のノート.md'}, **auth_headers
+        ).json()
+
+        assert [b['path'] for b in data['backlinks']] == ['40_Knowledge/sample.md']
+
+    def test_returns_empty_backlinks_when_unreferenced(self, client, auth_headers, indexed_vault):
+        """参照が無ければ backlinks は空配列であることを確認する。"""
+        data = client.get(
+            '/api/vault/notes/', {'path': '10_Daily/2020-01-01.md'}, **auth_headers
+        ).json()
+
+        assert data['backlinks'] == []
+
+    @pytest.mark.parametrize(
+        'bad_path', ['../secret.md', '/etc/passwd.md', 'scripts/tool.md', 'notes/file.txt']
+    )
+    def test_returns_400_for_unsafe_path(self, client, auth_headers, indexed_vault, bad_path):
+        """安全規則に反するパスは 400 になることを確認する。"""
+        response = client.get('/api/vault/notes/', {'path': bad_path}, **auth_headers)
+
+        assert response.status_code == 400
+
+    def test_returns_404_for_missing_note(self, client, auth_headers, indexed_vault):
+        """存在しないノートは 404 になることを確認する。"""
+        response = client.get('/api/vault/notes/', {'path': '00_Inbox/nope.md'}, **auth_headers)
+
+        assert response.status_code == 404
+
+
+class TestVaultApiResolveWikilink:
+    def test_resolves_by_frontmatter_title(self, client, auth_headers, indexed_vault):
+        """frontmatter の title でパスに解決できることを確認する。"""
+        response = client.get('/api/vault/resolve/', {'name': 'サンプル知識'}, **auth_headers)
+
+        assert response.status_code == 200
+        assert response.json()['path'] == '40_Knowledge/sample.md'
+
+    def test_resolves_by_filename(self, client, auth_headers, indexed_vault):
+        """ファイル名（.md 抜き）でも解決できることを確認する。"""
+        response = client.get('/api/vault/resolve/', {'name': 'keep'}, **auth_headers)
+
+        assert response.status_code == 200
+        assert response.json()['path'] == '00_Inbox/keep.md'
+
+    def test_ignores_heading_and_alias_suffixes(self, client, auth_headers, indexed_vault):
+        """#見出し や |別名 を落として解決することを確認する。"""
+        response = client.get(
+            '/api/vault/resolve/', {'name': 'サンプル知識#使い方'}, **auth_headers
+        )
+
+        assert response.json()['path'] == '40_Knowledge/sample.md'
+
+    def test_prefers_the_shallowest_path_on_duplicates(self, client, auth_headers, indexed_vault):
+        """同名が複数あるときは最も浅いパスを返すことを確認する。"""
+        Note.objects.create(path='deep/deeper/同名.md', title='同名', content_hash='a')
+        Note.objects.create(path='同名.md', title='同名', content_hash='b')
+
+        response = client.get('/api/vault/resolve/', {'name': '同名'}, **auth_headers)
+
+        assert response.json()['path'] == '同名.md'
+
+    def test_returns_404_when_not_found(self, client, auth_headers, indexed_vault):
+        """解決できなければ 404 になることを確認する。"""
+        response = client.get('/api/vault/resolve/', {'name': '存在しない'}, **auth_headers)
+
+        assert response.status_code == 404
+
+
+class TestVaultApiSearchNotes:
+    def test_returns_matching_notes(self, client, auth_headers, indexed_vault):
+        """本文一致のノートを結果に返すことを確認する。"""
+        response = client.get('/api/vault/search/', {'q': 'alpha'}, **auth_headers)
+
+        data = response.json()
+        assert response.status_code == 200
+        assert data['query'] == 'alpha'
+        assert '10_Daily/2020-01-01.md' in {r['path'] for r in data['results']}
+
+    def test_result_shape_matches_contract(self, client, auth_headers, indexed_vault):
+        """結果が契約どおりのフィールドを持ち、本文を含まないことを確認する。"""
+        data = client.get('/api/vault/search/', {'q': 'alpha'}, **auth_headers).json()
+
+        result = data['results'][0]
+        assert set(result) == {
+            'path',
+            'title',
+            'heading',
+            'snippet',
+            'score',
+            'modified_at',
+            'github_url',
+        }
+
+    def test_terms_are_combined_with_and(self, client, auth_headers, indexed_vault):
+        """スペース区切りが AND 条件になることを確認する。
+
+        AND はチャンク単位で効く。``alpha`` 単独なら sample.md も日次ノートも
+        ヒットするが、両方の語を含むチャンクを持つのは日次ノートだけ。
+        """
+        both = client.get('/api/vault/search/', {'q': 'alpha beta'}, **auth_headers).json()
+        single = client.get('/api/vault/search/', {'q': 'alpha'}, **auth_headers).json()
+
+        assert {r['path'] for r in both['results']} == {'10_Daily/2020-01-01.md'}
+        assert {r['path'] for r in single['results']} == {
+            '10_Daily/2020-01-01.md',
+            '40_Knowledge/sample.md',
+        }
+
+    def test_empty_query_returns_400(self, client, auth_headers, indexed_vault):
+        """空のクエリは 400 になることを確認する。"""
+        response = client.get('/api/vault/search/', {'q': '  '}, **auth_headers)
+
+        assert response.status_code == 400
+
+    def test_limit_caps_the_number_of_results(self, client, auth_headers, indexed_vault):
+        """limit で件数を絞れることを確認する。"""
+        data = client.get(
+            '/api/vault/search/', {'q': 'alpha', 'limit': 1}, **auth_headers
+        ).json()
+
+        assert len(data['results']) == 1
+
+
+class TestVaultApiCaptureNote:
+    def test_creates_note_and_returns_201(self, client, auth_headers, service):
+        """Inbox に新規ノートを作り 201 を返すことを確認する。"""
+        response = client.post(
+            '/api/vault/capture/',
+            data=json.dumps({'title': 'API から', 'body': '本文'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        data = response.json()
+        assert response.status_code == 201
+        assert data['path'].startswith('00_Inbox/')
+        assert data['title'] == 'API から'
+        assert data['pushed'] is True
+        assert (service.clone_dir / data['path']).exists()
+
+    def test_empty_title_uses_generated_name(self, client, auth_headers, service):
+        """タイトルが空でも自動命名で作成できることを確認する。"""
+        response = client.post(
+            '/api/vault/capture/',
+            data=json.dumps({'title': '', 'body': 'メモ'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code == 201
+        assert response.json()['path'].endswith('-memo.md')
+
+    def test_returns_502_when_push_fails(self, client, auth_headers, service, monkeypatch):
+        """push に失敗したら 502 を返すことを確認する。"""
+
+        def _fail(*args, **kwargs):
+            raise VaultPushError('push failed')
+
+        monkeypatch.setattr(type(service), 'create_inbox_note', _fail)
+
+        response = client.post(
+            '/api/vault/capture/',
+            data=json.dumps({'title': '送れない', 'body': ''}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code == 502
+
+    def test_returns_409_while_locked(self, client, auth_headers, service):
+        """ロック中の capture は 409 になることを確認する。"""
+        with service.lock():
+            response = client.post(
+                '/api/vault/capture/',
+                data=json.dumps({'title': 'ロック中', 'body': ''}),
+                content_type='application/json',
+                **auth_headers,
+            )
+
+        assert response.status_code == 409
+
+
+class TestVaultApiListThreads:
+    def test_returns_only_own_threads_newest_first(self, client, auth_headers, user, db):
+        """自分のスレッドだけを更新の新しい順で返すことを確認する。"""
+        other = get_user_model().objects.create_user(email='other@example.com', password='x')
+        ChatThread.objects.create(user=other, title='他人のスレッド')
+        old = ChatThread.objects.create(user=user, title='古い')
+        new = ChatThread.objects.create(user=user, title='新しい')
+
+        data = client.get('/api/vault/chat/threads/', **auth_headers).json()
+
+        assert [t['id'] for t in data] == [new.id, old.id]
+        assert '他人のスレッド' not in {t['title'] for t in data}
+
+    def test_includes_message_count(self, client, auth_headers, user, db):
+        """message_count に発言数が入ることを確認する。"""
+        thread = ChatThread.objects.create(user=user, title='t')
+        ChatMessage.objects.create(thread=thread, role='user', content='a')
+        ChatMessage.objects.create(thread=thread, role='assistant', content='b')
+
+        data = client.get('/api/vault/chat/threads/', **auth_headers).json()
+
+        assert data[0]['message_count'] == 2
+
+
+class TestVaultApiCreateThread:
+    def test_creates_thread_with_201(self, client, auth_headers, user, db):
+        """スレッドを作って 201 を返すことを確認する。"""
+        response = client.post(
+            '/api/vault/chat/threads/',
+            data=json.dumps({'title': '相談'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        data = response.json()
+        assert response.status_code == 201
+        assert data['title'] == '相談'
+        assert data['message_count'] == 0
+        assert ChatThread.objects.get(id=data['id']).user == user
+
+
+class TestVaultApiGetThread:
+    def test_returns_messages_in_order(self, client, auth_headers, user, db):
+        """発言を作成順で返すことを確認する。"""
+        thread = ChatThread.objects.create(user=user, title='t')
+        ChatMessage.objects.create(thread=thread, role='user', content='質問')
+        ChatMessage.objects.create(
+            thread=thread,
+            role='assistant',
+            content='回答',
+            sources=[{'path': 'a.md', 'title': 'a', 'heading': None, 'github_url': 'u'}],
+        )
+
+        data = client.get(f'/api/vault/chat/threads/{thread.id}/', **auth_headers).json()
+
+        assert [m['role'] for m in data['messages']] == ['user', 'assistant']
+        assert data['messages'][1]['sources'][0]['path'] == 'a.md'
+
+    def test_returns_404_for_another_users_thread(self, client, auth_headers, db):
+        """他人のスレッドは 404 になることを確認する。"""
+        other = get_user_model().objects.create_user(email='other2@example.com', password='x')
+        thread = ChatThread.objects.create(user=other, title='他人')
+
+        response = client.get(f'/api/vault/chat/threads/{thread.id}/', **auth_headers)
+
+        assert response.status_code == 404
+
+
+class TestVaultApiDeleteThread:
+    def test_deletes_and_returns_204(self, client, auth_headers, user, db):
+        """自分のスレッドを削除して 204 を返すことを確認する。"""
+        thread = ChatThread.objects.create(user=user, title='消す')
+
+        response = client.delete(f'/api/vault/chat/threads/{thread.id}/', **auth_headers)
+
+        assert response.status_code == 204
+        assert not ChatThread.objects.filter(id=thread.id).exists()
+
+    def test_returns_404_for_another_users_thread(self, client, auth_headers, db):
+        """他人のスレッドは削除できず 404 になることを確認する。"""
+        other = get_user_model().objects.create_user(email='other3@example.com', password='x')
+        thread = ChatThread.objects.create(user=other, title='他人')
+
+        response = client.delete(f'/api/vault/chat/threads/{thread.id}/', **auth_headers)
+
+        assert response.status_code == 404
+        assert ChatThread.objects.filter(id=thread.id).exists()
+
+
+class TestVaultApiSendChatMessage:
+    @pytest.fixture
+    def fake_stream(self, monkeypatch):
+        """Anthropic 呼び出しを固定チャンクに差し替える。"""
+        monkeypatch.setattr(
+            vault_api, 'stream_concierge_reply', lambda system, messages: iter(['回答の', '断片'])
+        )
+
+    def test_streams_sources_then_deltas_then_done(
+        self, client, auth_headers, user, indexed_vault, fake_stream
+    ):
+        """sources → delta → done の順に SSE を流すことを確認する。"""
+        thread = ChatThread.objects.create(user=user, title='')
+
+        response = client.post(
+            f'/api/vault/chat/threads/{thread.id}/messages/',
+            data=json.dumps({'message': 'alpha について教えて'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        events = _sse_events(response)
+        assert response.status_code == 200
+        assert response['Content-Type'] == 'text/event-stream'
+        assert response['X-Accel-Buffering'] == 'no'
+        assert 'sources' in events[0]
+        assert [e['delta'] for e in events[1:-1]] == ['回答の', '断片']
+        assert events[-1]['done'] is True
+
+    def test_saves_user_and_assistant_messages(
+        self, client, auth_headers, user, indexed_vault, fake_stream
+    ):
+        """ユーザー発言と assistant 発言の両方を保存することを確認する。"""
+        thread = ChatThread.objects.create(user=user, title='')
+
+        response = client.post(
+            f'/api/vault/chat/threads/{thread.id}/messages/',
+            data=json.dumps({'message': 'alpha について教えて'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+        events = _sse_events(response)
+
+        messages = list(thread.messages.order_by('created_at', 'id'))
+        assert [m.role for m in messages] == ['user', 'assistant']
+        assert messages[1].content == '回答の断片'
+        assert messages[1].id == events[-1]['message_id']
+
+    def test_sources_omit_chunk_content(
+        self, client, auth_headers, user, indexed_vault, fake_stream
+    ):
+        """sources イベントにノート本文を含めないことを確認する。"""
+        thread = ChatThread.objects.create(user=user, title='')
+
+        response = client.post(
+            f'/api/vault/chat/threads/{thread.id}/messages/',
+            data=json.dumps({'message': 'alpha'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        sources = _sse_events(response)[0]['sources']
+        assert sources
+        assert all(set(s) == {'path', 'title', 'heading', 'github_url'} for s in sources)
+
+    def test_sets_title_from_the_first_message(
+        self, client, auth_headers, user, indexed_vault, fake_stream
+    ):
+        """title が空なら最初の発言の先頭 40 文字を入れることを確認する。"""
+        thread = ChatThread.objects.create(user=user, title='')
+        question = 'あ' * 60
+
+        client.post(
+            f'/api/vault/chat/threads/{thread.id}/messages/',
+            data=json.dumps({'message': question}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        thread.refresh_from_db()
+        assert thread.title == 'あ' * 40
+
+    def test_keeps_existing_title(self, client, auth_headers, user, indexed_vault, fake_stream):
+        """既にタイトルがあれば上書きしないことを確認する。"""
+        thread = ChatThread.objects.create(user=user, title='決めたタイトル')
+
+        client.post(
+            f'/api/vault/chat/threads/{thread.id}/messages/',
+            data=json.dumps({'message': '別の話'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        thread.refresh_from_db()
+        assert thread.title == '決めたタイトル'
+
+    def test_streams_error_event_on_failure(
+        self, client, auth_headers, user, indexed_vault, monkeypatch
+    ):
+        """AI 呼び出しが失敗したら error イベントで終わることを確認する。"""
+
+        def _boom(system, messages):
+            raise RuntimeError('anthropic is down')
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(vault_api, 'stream_concierge_reply', _boom)
+        thread = ChatThread.objects.create(user=user, title='')
+
+        response = client.post(
+            f'/api/vault/chat/threads/{thread.id}/messages/',
+            data=json.dumps({'message': 'alpha'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        events = _sse_events(response)
+        assert 'error' in events[-1]
+        assert not thread.messages.filter(role='assistant').exists()
+
+    def test_returns_404_for_another_users_thread(self, client, auth_headers, indexed_vault, db):
+        """他人のスレッドには送信できないことを確認する。"""
+        other = get_user_model().objects.create_user(email='other4@example.com', password='x')
+        thread = ChatThread.objects.create(user=other, title='他人')
+
+        response = client.post(
+            f'/api/vault/chat/threads/{thread.id}/messages/',
+            data=json.dumps({'message': 'x'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code == 404
+
+
+class TestVaultApiFindBacklinks:
+    def test_matches_title_and_filename_forms(self, db):
+        """title 一致とファイル名一致の両方で被リンクを拾うことを確認する。"""
+        Note.objects.create(
+            path='a.md', title='A', content_hash='1', wikilinks=['サンプル知識']
+        )
+        Note.objects.create(path='b.md', title='B', content_hash='2', wikilinks=['sample'])
+        Note.objects.create(path='c.md', title='C', content_hash='3', wikilinks=['無関係'])
+
+        result = vault_api.find_backlinks('40_Knowledge/sample.md', 'サンプル知識')
+
+        assert {b['path'] for b in result} == {'a.md', 'b.md'}
+
+    def test_excludes_self_reference(self, db):
+        """自分自身は backlinks に含めないことを確認する。"""
+        Note.objects.create(path='self.md', title='Self', content_hash='1', wikilinks=['Self'])
+
+        assert vault_api.find_backlinks('self.md', 'Self') == []
+
+
+class TestVaultApiResolveNote:
+    def test_title_match_is_case_insensitive(self, db):
+        """タイトル一致で大文字小文字を区別しないことを確認する。"""
+        Note.objects.create(path='x.md', title='MyNote', content_hash='1')
+
+        assert vault_api.resolve_note('mynote').path == 'x.md'
+
+    def test_falls_back_to_filename_match(self, db):
+        """タイトルで見つからなければファイル名で解決することを確認する。"""
+        Note.objects.create(path='dir/target.md', title='まったく違う', content_hash='1')
+
+        assert vault_api.resolve_note('target').path == 'dir/target.md'
+
+    def test_returns_none_when_missing(self, db):
+        """見つからなければ None を返すことを確認する。"""
+        assert vault_api.resolve_note('存在しない') is None

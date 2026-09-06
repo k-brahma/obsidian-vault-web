@@ -1,0 +1,363 @@
+# obsidian-vault-web Guide
+
+Git リポジトリに置いた Obsidian vault を、PC がなくてもスマホ・iPad のブラウザから使うための単一ユーザー向け Web アプリ。
+ツリー閲覧 → キーワード検索 → `00_Inbox/` へのクイックメモ（commit・push）→ vault を根拠にした AI 相談（RAG、SSE ストリーミング）を提供する。
+
+**このリポジトリのコード・ドキュメント・commit メッセージに、vault の中身（人名・案件名・ノート本文）を書かないこと。**
+vault の内容はサーバ上の clone と DB のインデックスにのみ存在させる（DevLog 自動公開の対象リポジトリのため）。
+
+## 設計の要点
+
+- **Markdown の正本は GitHub リポジトリ**。サーバは `git clone` を持ち、DB には検索インデックス（パス・タイトル・frontmatter・チャンク・embedding）だけを置く。アプリをやめても vault はそのまま残る。
+- **利用者は 1 人**。公開登録は無効（`POST /api/auth/register` は常に 403、Google OAuth も未登録なら 403）。ユーザーは `createsuperuser` で作る。
+- **Web からの書き込みは新規ファイル追加のみ**（`00_Inbox/YYYY-MM-DD-<title>.md`）。既存ノートは編集しない（PC 側の未 push 変更と競合させない）。既存ノートを直したいときは GitHub の該当ページへ飛ぶ。
+- **AI は読み取り専用**。vault への書き込みツールは持たせない。会話履歴は DB に置き、vault には書かない。
+- **MCP は後回し**。`vault/services.py` の `VaultService` を先に作り、必要になったら MCP で被せる。
+- GitHub 認証は対象リポジトリ限定の **Deploy Key（write）**。秘密鍵は `vault-web-core/secrets/vault_deploy_key`（.gitignore 済み）。開発中は専用 branch、本番は `main` を使う（`.env` の `VAULT_BRANCH`）。
+
+API の取り決めは **`API_CONTRACT.md`** が正本。backend / frontend を別々に作るときはそちらを先に更新する。
+
+## CRITICAL ENVIRONMENT RULES - 必ず守れ！
+
+### 1. 会話開始時の義務
+**必ず最初に.envファイルを確認し、以下のフォーマットで明示的に宣言すること:**
+
+**環境確認の手順:**
+1. 「.envを確認します」と明示的に発言
+2. **このリポジトリの `vault-web-core/.env` を読み取る**
+3. **重要**: .envファイルが見つからない場合:
+   - 「.envが見つからない」と表示
+   - **作業を中止し、ユーザーに報告**
+   - 勝手に環境を推測しない
+4. ENV値を確認して以下のように宣言（`dev/DEV` は開発、`prod/PROD` は本番として扱う）:
+
+**本番環境の場合:**
+```
+.envを確認します
+確認しました。値がPRODなので、ここは本番環境ですね
+**ここは本番環境（ENV=PROD）だと理解しています。**
+```
+
+**開発環境の場合:**
+```
+.envを確認します
+確認しました。値がDEV（またはdev）なので、ここは開発環境ですね
+**ここは開発環境（ENV=DEV）だと理解しています。**
+```
+
+### 2. コマンド実行時の義務
+**すべてのDockerコマンド実行前に環境を再確認し、以下のように明示すること:**
+- 本番環境: 「本番環境なので docker compose を使用します」
+- 開発環境: 「開発環境なので docker compose -f docker-compose.dev.yml を使用します」
+
+**`docker-compose.local-ports.yml` が存在する場合は、常に `dev.yml` と重ねて使うこと。**
+ポート競合の有無を自分で判断せず、local-ports がある限り必ず付与する。
+- `docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml ...`
+
+このマシンでは複数PJが同時に起動するため、local-ports なしだとポートが衝突する。
+`npm run dev -- --host ... --port ...` で host 側に仮サーバを立てるのは禁止。
+
+### 3. 環境の識別方法
+1. **必ず.envファイルを確認**: `ENV` の値が `PROD/prod` か `DEV/dev` かを確認する
+2. **本番環境 (ENV=PROD)**:
+   - コマンド: `docker compose` (※-fフラグなし)。共有 nginx-proxy の背後で動かすときは `-f docker-compose.yml -f docker-compose.proxy.yml`
+   - Email: AWS SES使用 (anymail backend)
+   - Debug: False
+
+3. **開発環境 (ENV=DEV)**:
+   - コマンド: `docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml`
+   - Email: コンソール出力 (console backend)
+   - Debug: True
+
+**違反した場合、ユーザーは激怒する。必ず守れ！**
+
+## Ports (local-ports stack)
+
+`docker-compose.local-ports.yml`（.gitignore 対象。同じマシンで複数プロジェクトを動かすときのポート振替）の割当例は **19xxx 帯**:
+
+| Service | Host port |
+|---|---|
+| frontend | 19173 |
+| backend | 19800 |
+| postgres | 19432 |
+| redis | 19379 |
+
+- Swagger UI: http://localhost:19800/api/docs
+- Frontend: http://localhost:19173
+
+## CRITICAL DATA PROTECTION RULE
+
+**NEVER USE THE -v FLAG WITH docker compose down**
+
+The -v flag permanently deletes ALL volumes including:
+- PostgreSQL database (all tables, users, data)
+- vault の clone（`vault_repo_dev` / `vault_repo`）
+- Redis data
+- Node modules
+
+This action is IRREVERSIBLE. There is no undo.
+
+If you encounter database errors, investigate the actual cause first.
+Do NOT assume volume deletion is the solution.
+
+## Docker Prune Rule
+
+**本番環境では `docker system prune` に `--volumes` オプションを付けないこと。**
+
+```bash
+# 正しい（ボリュームを保持）
+docker system prune -af
+
+# 禁止（未使用ボリュームも削除される）
+docker system prune -af --volumes
+```
+
+## Git Safety Rule
+
+**ユーザーの明示的な許可がない限り、`git checkout -- ...` を実行してはいけない。**
+
+これは未コミット変更を破壊しうる操作として扱うこと。
+「自分が増やした差分を戻すつもりだった」は理由にならない。
+
+同様に、未コミット変更を消しうる git 操作は、対象が完全に自分の変更だけだと確信していても独断で実行しないこと。
+差分整理や巻き戻しが必要な場合は、先に状況を報告し、ユーザーの明示的な許可を得ること。
+
+**`git add` / `git commit` / `git push` は、ユーザーが明示的に依頼したときだけ実行すること。**
+
+`go ahead` や `implement` のような実装着手の指示は、コード変更と検証の許可を意味するだけであり、commit/push の許可を含まない。
+
+**vault リポジトリへの push は、アプリの `VaultService` 経由で `VAULT_BRANCH` にだけ行う。** 開発中に vault の `main` へ push しない。
+
+## Nginx Restart Rule (Production)
+
+**本番環境で `backend` または `frontend` コンテナを再起動・リビルドした場合は、必ず `nginx` も再起動すること。**
+（共有 nginx-proxy 構成のときは `nginx-proxy` を再起動する。）
+
+Nginxは起動時にupstreamのホスト名をIPアドレスに解決してキャッシュする。
+backend/frontendを再起動するとコンテナのIPが変わるが、nginxは古いIPを参照し続けて502エラーになる。
+
+```bash
+docker compose restart nginx
+```
+
+## Frontend Restart Rule
+
+**ローカル開発環境（ENV=DEV）で `frontend-sveltekit/` を更新した場合のみ、`frontend` コンテナを再起動すること。**
+
+これは任意ではない。frontend を更新したのに再起動していない状態で、作業完了扱いにしてはいけない。
+
+必須手順:
+1. `frontend-sveltekit/` 配下を変更する
+2. `frontend` コンテナを再起動する
+3. 再起動が完了したことを確認してから報告する
+
+```bash
+cd vault-web-core
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml restart frontend
+```
+
+不要なケース:
+- backend のみ変更したとき
+- ドキュメントのみ変更したとき
+
+## Playwright Execution Rule
+
+Playwright を実行する前に、必ず `PLAYWRIGHT_POLICY.md` と `vault-web-core/frontend-sveltekit/PLAYWRIGHT_PROJECT.md` を読むこと。
+
+- Playwright の標準実行場所はホストではなく `frontend` コンテナ内とする
+- ホストで `npx playwright test` を直接実行してはならない
+- 実行は repo ルートの `scripts/playwright.sh` を使うこと
+- `docker-compose.local-ports.yml` が存在する環境では、Playwright 実行時も必ず `-f docker-compose.local-ports.yml` を付けること
+
+```bash
+./scripts/playwright.sh tests/e2e/<spec>.spec.js
+./scripts/playwright.sh tests/e2e/<spec>.spec.js -g "test name"
+```
+
+## Docker Commands
+This project uses `docker compose` (not `docker-compose`):
+
+### For PRODUCTION:
+```bash
+docker compose up -d
+docker compose down
+
+# IMPORTANT: After code changes, you MUST rebuild the container!
+# NEVER use 'restart' - it does NOT apply code changes!
+docker compose build frontend && docker compose up -d frontend
+docker compose build backend && docker compose up -d backend
+
+docker compose logs -f backend
+```
+
+### For DEVELOPMENT (local environment):
+```bash
+# Start all services with local non-default ports（このマシンでは常にこれ）
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml up -d
+
+# Stop
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml down
+
+# Restart specific service
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml restart frontend
+
+# View logs
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml logs -f backend
+```
+
+## Project Structure
+```
+vault-web/
+├── CLAUDE.md                        # Claude Code instructions (points here)
+├── AGENTS.md                        # OpenAI Codex instructions (points here)
+├── PROJECT.md                       # This file - shared project guide
+├── API_CONTRACT.md                  # backend / frontend の API 取り決め（正本）
+├── PLAYWRIGHT_POLICY.md             # Playwright E2E 共通方針
+├── scripts/playwright.sh
+├── vault-web-core/
+│   ├── .env / .env.example
+│   ├── secrets/vault_deploy_key     # GitHub Deploy Key（.gitignore 済み）
+│   ├── docker-compose{.yml,.dev.yml,.local-ports.yml,.proxy.yml}
+│   ├── nginx.{dev,prod}.conf
+│   ├── backend/
+│   │   ├── CODING_POLICY.md         # バックエンド規約
+│   │   ├── PYTEST.md                # pytest 運用ガイド
+│   │   ├── accounts/                # 認証（email+検証 / Google OAuth / MFA / JWT / 削除フロー）
+│   │   ├── vault/                   # vault 本体（下記 Domain Model）
+│   │   └── core/                    # settings / urls / celery / ai_prompts
+│   └── frontend-sveltekit/
+│       ├── CODING_POLICY.md
+│       ├── PLAYWRIGHT_PROJECT.md
+│       └── src/routes/{login,capture,vault,search,chat,settings,...}
+```
+
+## Domain Model (vault app)
+
+- `VaultService`（`vault/services.py`）— git 操作（clone / fetch / pull / commit / push、`GIT_SSH_COMMAND` で Deploy Key を使う）、パス検証、ノート読み出し、Inbox への新規ファイル追加。**API・indexer・管理コマンドはすべてこれを経由する。**
+- `Note` — インデックスされたノート 1 件。`path`（一意）、`title`、`frontmatter`（JSON）、`body`、`content_hash`、`size`、`modified_at`、`wikilinks`（JSON の配列）
+- `NoteChunk` — 見出し単位のチャンク。`note` FK、`ordinal`、`heading`、`content`、`embedding`（pgvector、1536 次元。embedding 未生成なら NULL）
+- `SyncState` — 1 行だけ。`head_commit`、`last_synced_at`、`last_indexed_at`
+- `ChatThread` / `ChatMessage` — AI 相談スレッド（ユーザー単位で複数）。`ChatMessage.sources` に根拠ノートを JSON で持つ
+
+### パスの安全規則（`VaultService` で必ず検査する）
+
+- 相対パスのみ。`..`、絶対パス、`\`、symlink を拒否
+- `.md` のみ読み書き。`.git/`、ドット始まりディレクトリ、`VAULT_INDEX_EXCLUDE_DIRS` は対象外
+- 書き込みは `VAULT_INBOX_DIR`（`00_Inbox`）配下の**新規ファイルのみ**。既存ファイルの上書き・削除はしない
+
+### 同期とインデックス
+
+- `POST /api/vault/sync/`: `git fetch` → `pull --ff-only` → `content_hash` が変わった `.md` だけ再チャンク・再 embedding。消えたファイルは `Note` を削除。同時実行は 1 本（ロック）
+- 初回のフルインデックスは管理コマンド `python manage.py reindex_vault`（`--no-embed` で embedding をスキップ）
+- embedding は OpenAI `text-embedding-3-small`。`OPENAI_API_KEY` が空なら embedding を作らず、検索はキーワードのみで動く
+- 検索はキーワード（本文・タイトルの AND 部分一致）と意味検索（cosine）を RRF で融合
+
+### AI 機能
+
+| 機能 | エンドポイント | 備考 |
+|---|---|---|
+| AI 相談（RAG） | `POST /api/vault/chat/threads/{id}/messages/` | SSE。最初に `sources`、続いて `delta`。読むだけ（副作用なし） |
+
+system prompt は `core/ai_prompts/templates/vault/concierge_system.txt`。根拠ノートを `[[ノート名#見出し]]` で示すよう指示する。
+
+### 画面構成
+
+- `/capture` — クイックメモ（ログイン後の初期画面）。タイトル + 本文 → `00_Inbox/` に新規ファイルを commit・push
+- `/vault` — ツリー表示。ファイルをクリックで本文を表示、「GitHub で開く」リンク（`?plain=1`）
+- `/vault/note?path=…` — ノート単体表示（検索結果・AI 出典からの遷移先）
+- `/search` — キーワード検索
+- `/chat`, `/chat/[id]` — AI コンシェルジュ（スレッド一覧・会話）
+- `/settings/account` — アカウント・MFA（既存）
+
+## Vault Setup
+
+1. vault リポジトリ → Settings → Deploy keys に `secrets/vault_deploy_key.pub` を **Allow write access** で登録する
+2. `.env` の `VAULT_REPO_URL` と `VAULT_BRANCH` を確認する（開発は専用 branch、本番は `main`）
+3. 起動後、初回だけフルインデックスを作る:
+
+```bash
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend \
+  python manage.py reindex_vault
+```
+
+4. ユーザーを作る（登録画面はない）:
+
+```bash
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend \
+  python manage.py createsuperuser
+```
+
+## API Documentation
+Once Django is running, access the Swagger UI at:
+- http://localhost:19800/api/docs （local-ports 起動時）
+
+## Key Features
+1. **Authentication**: Email/password + MFA (TOTP)。公開登録なし。Google OAuth は設定すれば使える（未登録は 403）
+2. **Vault browser**: ツリー表示・ノート閲覧・GitHub へのリンク
+3. **Search**: キーワード + 意味検索（pgvector）
+4. **Quick capture**: `00_Inbox/` へ新規ファイルを commit・push
+5. **AI concierge**: vault を根拠にした相談チャット（Anthropic API、SSE ストリーミング）
+
+## Development Commands
+```bash
+# Run Django migrations
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend python manage.py migrate
+
+# Django shell
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend python manage.py shell
+```
+
+## Environment Variables
+`vault-web-core/.env` に置く（`.env.example` 参照）。最低限:
+```
+ENV=DEV
+ANTHROPIC_API_KEY=...         # 回答生成
+OPENAI_API_KEY=...            # embedding（空ならキーワード検索のみ）
+FIELD_ENCRYPTION_KEY=...      # Fernet key（MFA secret 暗号化）
+VAULT_REPO_URL=git@github.com:your-name/your-vault.git
+VAULT_BRANCH=main             # 開発中は専用 branch にしてもよい
+```
+
+## Frontend Coding Rules
+- frontend を変更する前に `vault-web-core/frontend-sveltekit/CODING_POLICY.md` を確認すること。
+- API 呼び出し、認証 Cookie、CSRF、OAuth の実装詳細を route / component に散らさず、`CODING_POLICY.md` の責務分離ルールに従うこと。
+
+## Backend Coding Rules
+- backend を変更する前に `vault-web-core/backend/CODING_POLICY.md` を確認すること。
+- import は module level に置くことを原則とし、関数内 import は明確な技術的理由がある場合に限る。
+- backend を変更したら、少なくとも `ruff check .` と `python manage.py check` を通すこと。
+- backend の機能追加や分岐変更を行った場合は、関連する pytest も実行すること。
+
+### Pytest Reference Order
+pytest / backend テストを触る場合は、作業前に以下を確認すること:
+1. `PROJECT.md` の Testing
+2. `vault-web-core/backend/CODING_POLICY.md`
+3. `vault-web-core/backend/PYTEST.md`
+4. `vault-web-core/backend/pytest.ini`
+5. 対象アプリ配下の既存テストファイル
+
+### Playwright Reference Order
+Playwright / E2E を触る場合は、作業前に以下をこの順で確認すること:
+1. ルートの `PLAYWRIGHT_POLICY.md`
+2. `vault-web-core/frontend-sveltekit/PLAYWRIGHT_PROJECT.md`
+3. `vault-web-core/frontend-sveltekit/tests/TESTING_GUIDE.md` （存在する場合）
+
+### Test File Placement
+テストファイルは対応するソースファイルのパス構造に合わせて配置する:
+- `vault/tests/test_api.py` — 既存ファイルにテストを追加
+- `vault/tests/test_api/test_chat.py` — ファイルが大きくなったらサブディレクトリに分割
+
+トップレベルに独立したアドホックなテストファイルを作らないこと。
+
+### Backend Unit Tests
+
+```bash
+# Run all backend tests
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend python -m pytest
+
+# Run specific module tests
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend python -m pytest vault/tests/ -v
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend python -m pytest accounts/tests/ -v
+```
+
+git 操作のテストは、`tmp_path` に bare リポジトリを作って `VAULT_REPO_URL` に指定する（GitHub には出ない）。Anthropic / OpenAI はモックする。

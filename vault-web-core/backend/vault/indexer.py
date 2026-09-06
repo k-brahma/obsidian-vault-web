@@ -1,0 +1,328 @@
+"""Markdown を検索インデックス（``Note`` / ``NoteChunk``）へ取り込む処理。
+
+チャンク分割・wikilink 抽出・差分判定をここに置き、``VaultService``（git と
+ファイル）と ``embeddings``（OpenAI）を組み合わせる。API と管理コマンドの
+どちらからも同じ関数を呼ぶ。
+"""
+
+import logging
+import re
+import time
+
+from django.db import transaction
+from django.utils import timezone
+
+from .embeddings import embed_texts, embedding_enabled
+from .models import Note, NoteChunk, SyncState
+from .services import VaultBusyError, get_vault_service
+
+logger = logging.getLogger('vault')
+
+#: 1 チャンクの目安上限（文字数）。超えたら段落境界で分割する。
+MAX_CHUNK_CHARS = 1500
+
+HEADING_RE = re.compile(r'^(#{1,6})\s+(.*)$')
+WIKILINK_RE = re.compile(r'\[\[([^\[\]]+?)\]\]')
+FENCE_RE = re.compile(r'^\s*(```|~~~)')
+
+
+def chunk_note(body: str) -> list[tuple[str | None, str]]:
+    """本文を見出し単位のチャンクへ分割する。
+
+    見出し行そのものはチャンクの ``heading`` に持たせ、本文側には含めない。
+    1 チャンクが :data:`MAX_CHUNK_CHARS` を超える場合は段落（空行）境界で
+    さらに分割する。空チャンクは捨てる。
+
+    :param body: frontmatter を除いた本文。
+    :return: ``(heading or None, content)`` のリスト。
+    """
+    if not body:
+        return []
+
+    sections: list[tuple[str | None, list[str]]] = [(None, [])]
+    in_fence = False
+
+    for line in body.splitlines():
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+            sections[-1][1].append(line)
+            continue
+
+        match = None if in_fence else HEADING_RE.match(line)
+        if match:
+            heading = f'{match.group(1)} {match.group(2).strip()}'.strip()
+            sections.append((heading, []))
+        else:
+            sections[-1][1].append(line)
+
+    chunks: list[tuple[str | None, str]] = []
+    for heading, lines in sections:
+        content = '\n'.join(lines).strip()
+        if not content:
+            continue
+        for piece in _split_long(content):
+            chunks.append((heading, piece))
+    return chunks
+
+
+def _split_long(content: str) -> list[str]:
+    """長すぎるチャンクを段落境界で分割する。"""
+    if len(content) <= MAX_CHUNK_CHARS:
+        return [content]
+
+    pieces: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    for paragraph in content.split('\n\n'):
+        para = paragraph.strip()
+        if not para:
+            continue
+        if current and current_len + len(para) + 2 > MAX_CHUNK_CHARS:
+            pieces.append('\n\n'.join(current))
+            current = []
+            current_len = 0
+        if len(para) > MAX_CHUNK_CHARS:
+            # 段落単体が上限を超える場合は文字数で機械的に切る
+            for start in range(0, len(para), MAX_CHUNK_CHARS):
+                pieces.append(para[start : start + MAX_CHUNK_CHARS])
+            continue
+        current.append(para)
+        current_len += len(para) + 2
+
+    if current:
+        pieces.append('\n\n'.join(current))
+    return [p for p in pieces if p.strip()]
+
+
+def extract_wikilinks(body: str) -> list[str]:
+    """``[[…]]`` のリンク先ノート名を出現順・重複なしで取り出す。
+
+    ``[[name|alias]]`` と ``[[name#heading]]`` は ``name`` 部分だけを返す。
+    コードブロック内の記述は無視する。
+    """
+    if not body:
+        return []
+
+    names: list[str] = []
+    seen: set[str] = set()
+    in_fence = False
+
+    for line in body.splitlines():
+        if FENCE_RE.match(line):
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            continue
+        for raw in WIKILINK_RE.findall(line):
+            name = raw.split('|', 1)[0].split('#', 1)[0].strip()
+            if name and name not in seen:
+                seen.add(name)
+                names.append(name)
+    return names
+
+
+@transaction.atomic
+def _upsert_note(path: str, data: dict) -> Note:
+    """ノート本体とチャンクを作り直す（embedding は後段でまとめて入れる）。"""
+    note, _ = Note.objects.update_or_create(
+        path=path,
+        defaults={
+            'title': data['title'],
+            'frontmatter': data['frontmatter'],
+            'body': data['body'],
+            'content_hash': data['content_hash'],
+            'size': data['size'],
+            'modified_at': data['modified_at'],
+            'wikilinks': extract_wikilinks(data['body']),
+        },
+    )
+    note.chunks.all().delete()
+    NoteChunk.objects.bulk_create(
+        [
+            NoteChunk(note=note, ordinal=ordinal, heading=heading, content=content)
+            for ordinal, (heading, content) in enumerate(chunk_note(data['body']))
+        ]
+    )
+    return note
+
+
+def _embed_pending(note_ids: list[int]) -> int:
+    """embedding が未設定のチャンクをまとめて埋める。
+
+    :return: 実際に embedding を書き込んだチャンク数。
+    """
+    if not note_ids or not embedding_enabled():
+        return 0
+
+    pending = list(
+        NoteChunk.objects.filter(note_id__in=note_ids, embedding__isnull=True).order_by('id')
+    )
+    if not pending:
+        return 0
+
+    vectors = embed_texts([chunk.content for chunk in pending])
+    updated = []
+    for chunk, vector in zip(pending, vectors):
+        if vector is None:
+            continue
+        chunk.embedding = vector
+        updated.append(chunk)
+
+    if updated:
+        NoteChunk.objects.bulk_update(updated, ['embedding'])
+    return len(updated)
+
+
+def index_paths(paths, *, embed: bool = True) -> dict:
+    """指定パスを読み込んでインデックスを更新する。
+
+    ``content_hash`` が既存の ``Note`` と同じものはチャンク再生成も embedding も
+    せずスキップする（差分同期を安価にするため）。読めなくなったパスは
+    ``Note`` ごと削除する。
+
+    :param paths: vault ルートからの相対パスの列。
+    :param embed: ``False`` なら embedding を作らない（``--no-embed``）。
+    :return: ``{'indexed': int, 'skipped': int, 'removed': int, 'embedded_chunks': int}``
+    """
+    service = get_vault_service()
+    paths = list(paths)
+    existing = dict(Note.objects.filter(path__in=paths).values_list('path', 'content_hash'))
+
+    indexed = 0
+    skipped = 0
+    removed = 0
+    touched_note_ids: list[int] = []
+
+    for path in paths:
+        try:
+            data = service.read_note(path)
+        except (FileNotFoundError, OSError):
+            # git 上は変更扱いでも実体が消えている（削除・除外への移動）
+            removed += remove_paths([path])
+            continue
+        except Exception:
+            logger.warning('failed to read note during indexing (path=%s)', path)
+            continue
+
+        if existing.get(path) == data['content_hash']:
+            skipped += 1
+            continue
+
+        note = _upsert_note(path, data)
+        touched_note_ids.append(note.id)
+        indexed += 1
+
+    embedded = _embed_pending(touched_note_ids) if embed else 0
+    return {
+        'indexed': indexed,
+        'skipped': skipped,
+        'removed': removed,
+        'embedded_chunks': embedded,
+    }
+
+
+def remove_paths(paths) -> int:
+    """インデックスからノートを削除する。
+
+    チャンクは cascade で消えるため、戻り値は ``Note`` の削除件数だけを数える
+    （``delete()`` の第 1 要素は関連行を含む合計で、API の ``removed`` とは意味が
+    違う）。
+
+    :return: 削除した ``Note`` の件数。
+    """
+    paths = list(paths)
+    if not paths:
+        return 0
+    _, per_model = Note.objects.filter(path__in=paths).delete()
+    return per_model.get('vault.Note', 0)
+
+
+def full_reindex(*, embed: bool = True) -> dict:
+    """vault 全体を走査してインデックスを作り直す。
+
+    vault から消えたノートも取り除くため、初回構築と整合性回復の両方に使える。
+    """
+    service = get_vault_service()
+    paths = list(service.iter_note_paths())
+    result = index_paths(paths, embed=embed)
+
+    stale = list(Note.objects.exclude(path__in=paths).values_list('path', flat=True))
+    result['removed'] += remove_paths(stale)
+
+    state = SyncState.load()
+    state.last_indexed_at = timezone.now()
+    state.save()
+    return result
+
+
+def incremental_reindex(changed_paths, removed_paths, *, embed: bool = True) -> dict:
+    """変更・削除されたパスだけを反映する。"""
+    result = index_paths(changed_paths, embed=embed)
+    result['removed'] += remove_paths(removed_paths)
+
+    state = SyncState.load()
+    state.last_indexed_at = timezone.now()
+    state.save()
+    return result
+
+
+def sync_and_index(*, embed: bool = True) -> dict:
+    """git から取り込み、差分だけ再インデックスして状態を更新する。
+
+    sync と capture は同時に 1 本だけ動かす（ロックを取れなければ
+    :class:`~vault.services.VaultBusyError`）。ローカルに未 push の commit が
+    残っていれば、ここで push を再試行する。
+
+    :return: API_CONTRACT §1 の ``POST /api/vault/sync/`` 応答に対応する dict。
+    :raises VaultBusyError: 別の sync / capture が実行中の場合。
+    """
+    started = time.monotonic()
+    service = get_vault_service()
+
+    with service.lock():
+        service.ensure_repo()
+        pull_result = service.pull()
+        service.push_if_ahead()
+
+        state = SyncState.load()
+        before = pull_result['before'] if state.head_commit else None
+
+        if not before:
+            result = full_reindex(embed=embed)
+            changed_count = result['indexed'] + result['skipped']
+        else:
+            changed, removed = service.changed_md_paths(before, pull_result['after'])
+            result = incremental_reindex(changed, removed, embed=embed)
+            changed_count = len(changed) + len(removed)
+
+        head_commit, head_committed_at = service.head_info()
+        now = timezone.now()
+        state = SyncState.load()
+        state.head_commit = head_commit
+        state.head_committed_at = head_committed_at
+        state.last_synced_at = now
+        state.last_indexed_at = now
+        state.save()
+
+    return {
+        'pulled': pull_result['pulled'],
+        'head_commit': head_commit,
+        'changed': changed_count,
+        'indexed': result['indexed'],
+        'removed': result['removed'],
+        'embedded_chunks': result['embedded_chunks'],
+        'duration_ms': int((time.monotonic() - started) * 1000),
+    }
+
+
+__all__ = [
+    'VaultBusyError',
+    'chunk_note',
+    'extract_wikilinks',
+    'full_reindex',
+    'incremental_reindex',
+    'index_paths',
+    'remove_paths',
+    'sync_and_index',
+]

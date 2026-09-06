@@ -1,0 +1,11 @@
+{% load tz %}Hello {{ full_name|default:"there" }},
+
+We have received your request to delete your VaultWeb account.
+
+Your account and its data are scheduled to be permanently deleted on:
+{{ deletion_scheduled_for|utc|date:"Y-m-d H:i" }} (UTC)
+
+Until then, you can still sign in. If you change your mind, sign in and cancel
+the deletion from the warning banner shown at the top of every page.
+
+If you did not request this, sign in and cancel the deletion immediately.

@@ -1,0 +1,9 @@
+# Disk usage alert for VaultWeb production.
+# Sends email through the Django email backend, which is configured to use SES in PROD.
+#
+# Install with:
+#   crontab -e
+#
+# Recommended schedule: every 5 minutes.
+#
+7 * * * * /home/webapp/vault-web/vault-web-core/scripts/check-disk-usage.sh >> /home/webapp/vault-web/vault-web-core/disk-monitor.log 2>&1
