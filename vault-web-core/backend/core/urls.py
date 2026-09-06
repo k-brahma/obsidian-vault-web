@@ -2,6 +2,8 @@
 URL configuration for vault-web project.
 """
 
+import math
+
 from django.conf import settings
 from django.conf.urls.static import static
 from django.http import JsonResponse
@@ -42,12 +44,13 @@ def throttled_handler(request, exc):
     """429 の本文を ``{"detail": "too many requests"}`` にそろえ、待ち時間を返す。
 
     ``Retry-After``（秒）を付けるのは、クライアントが闇雲に再試行しなくて
-    済むようにするため。1 秒未満でも 1 に切り上げる。
+    済むようにするため。**切り上げる**（切り捨てると、指示どおり待ったのに
+    まだ 429 が返る）。
     """
     response = api.create_response(request, {'detail': THROTTLED_DETAIL}, status=429)
     wait = getattr(exc, 'wait', None)
     if wait:
-        response['Retry-After'] = str(max(1, int(wait)))
+        response['Retry-After'] = str(max(1, math.ceil(wait)))
     return response
 
 

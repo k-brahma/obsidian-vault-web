@@ -66,6 +66,7 @@ Google OAuth は第1段階では未設定でよい（email/password + MFA でロ
 - vault の clone は volume `vault_repo`（`/vault-data`）にある。`docker compose down -v` は絶対に使わない
 - PC 側で main に push したあと、Web で「同期」を押せば差分だけ再インデックスされる（Webhook は第5段階で追加予定）
 - DB バックアップは `backup_cron.sh` / `backend/scripts/backup_db.sh`
+- `ATOMIC_REQUESTS` を settings に入れない（起動時に拒否される）。`VaultConfig` やユーザーを Django shell から直接 `delete()` しない（API か purge を使う）
 - アカウント削除の定期 purge（`delete_due_accounts`）は単一ユーザー利用では不要
 
 ## ヘルスチェック

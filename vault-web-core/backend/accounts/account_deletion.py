@@ -25,7 +25,6 @@ from vault.services import (
     VaultBusyError,
     VaultError,
     purge_staged,
-    remove_user_lock_file,
     stage_workspace_for_removal,
     staged_paths_for_user,
     user_lock_by_id,
@@ -349,18 +348,18 @@ def purge_vault_workspace(user: CustomUser) -> bool:
 
     # 過去の削除で ``.trash`` に取り残された分もここで回収する（消し忘れると
     # 持ち主のいない平文 Deploy Key が残り続ける）。
-    user_id = user.id
-    staged = staged_paths_for_user(user_id)
+    staged = staged_paths_for_user(user.id)
     if not staged:
         return False
 
     # 実削除は commit 後に回す。ここで消すと、後続の DB 失敗でロールバック
     # したときに作業ツリーだけが戻らない。
-    def _cleanup():
-        purge_staged(staged)
-        remove_user_lock_file(user_id)
-
-    transaction.on_commit(_cleanup)
+    #
+    # **ロックファイルは消さない。** 保持者は fd を握っているので排他自体は
+    # 壊れないが、消した直後に別リクエストが同じパスへ新しい inode を作れて
+    # しまい、旧ロックを持ったままの処理と並走できる。残骸として残すほうが
+    # 安全で、各操作はロック取得後に設定・ユーザーの存在を確かめ直している。
+    transaction.on_commit(lambda: purge_staged(staged))
     return True
 
 
@@ -441,7 +440,7 @@ def _purge_single_account(user_id, now) -> str:
             user.delete()
             record_audit(user_id_text, AccountDeletionAuditLog.PURGE_SUCCEEDED)
             transaction.on_commit(
-                lambda: _post_commit_file_cleanup(user_id_text, file_names)
+                lambda: _safe_post_commit_cleanup(user_id_text, file_names)
             )
         return 'purged'
     except VaultBusyError:
@@ -461,6 +460,22 @@ def _purge_single_account(user_id, now) -> str:
             {'error': str(exc)},
         )
         return 'failed'
+
+
+def _safe_post_commit_cleanup(user_id_text: str, file_names: list[str]) -> None:
+    """commit 後の後始末を、絶対に例外を出さない形で実行する。
+
+    ``on_commit`` の中で例外が出ると ``transaction.atomic()`` の ``__exit__``
+    から送出され、外側の ``except`` が **既に commit 済みの削除**を
+    ``PURGE_FAILED`` として記録してしまう（実際には成功している）。
+    ファイル削除の失敗はログに残し、``.trash`` の sweep に委ねる。
+    """
+    try:
+        _post_commit_file_cleanup(user_id_text, file_names)
+    except Exception:
+        logger.error(
+            'post-commit cleanup failed for purged account %s', user_id_text, exc_info=True
+        )
 
 
 def _post_commit_file_cleanup(user_id_text: str, file_names: list[str]) -> None:

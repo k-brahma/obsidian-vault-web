@@ -14,7 +14,7 @@ from django.utils import timezone
 
 from .embeddings import embed_texts, embedding_enabled
 from .models import Note, NoteChunk, SyncState
-from .services import VaultBusyError, sweep_trash
+from .services import VaultBusyError, sweep_user_trash
 
 logger = logging.getLogger('vault')
 
@@ -289,9 +289,11 @@ def sync_and_index(service, *, embed: bool = True) -> dict:
     user = service.user
 
     with service.lock():
-        # 前回の削除で消し損ねた退避物（平文の Deploy Key を含む）をここで回収
-        # する。定期ジョブを別途組まなくても、使っている限り片付く。
-        sweep_trash(user_id=user.id)
+        # ロックを取るまでに設定が消えている / 変わっている可能性がある
+        service.reload_config()
+        # 前回の削除で消し損ねた**自分の**退避物をここで回収する。他人の分に
+        # 触らないのは、まだ commit していない退避物を横から奪わないため。
+        sweep_user_trash(user.id)
         service.ensure_repo()
         pull_result = service.pull()
         service.push_if_ahead()

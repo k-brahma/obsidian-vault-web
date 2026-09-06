@@ -12,6 +12,7 @@ import subprocess
 import pytest
 from django.utils import timezone
 
+from vault import services
 from vault.models import ChatThread, Note, NoteChunk, SyncState
 from vault.services import (
     VaultBusyError,
@@ -511,8 +512,45 @@ class TestVaultServicePrepareSshCommand:
 
         VaultService(vault_config)._prepare_ssh_command()
 
-        leftovers = [p.name for p in vault_config.ssh_dir.iterdir() if p.name.endswith('.tmp')]
-        assert leftovers == []
+        assert list(vault_config.ssh_dir.glob('.id_key.*')) == []
+
+    def test_removes_the_temporary_file_when_replace_fails(self, vault_config, monkeypatch):
+        """差し替えに失敗しても秘密鍵入りの一時ファイルを残さないことを確認する。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+
+        def _boom(src, dst):
+            raise OSError('replace failed')
+
+        monkeypatch.setattr(services.os, 'replace', _boom)
+
+        with pytest.raises(OSError):
+            VaultService(vault_config)._prepare_ssh_command()
+
+        assert list(vault_config.ssh_dir.glob('.id_key.*')) == []
+
+    def test_cleans_up_leftovers_from_a_previous_crash(self, vault_config):
+        """前回の中断で残った一時ファイル（秘密鍵入り）を次回に片付けることを確認する。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        ssh_dir = vault_config.ssh_dir
+        ssh_dir.mkdir(parents=True, exist_ok=True)
+        stale = ssh_dir / '.id_key.crashed'
+        stale.write_text('LEAKED PRIVATE KEY\n', encoding='utf-8')
+
+        VaultService(vault_config)._prepare_ssh_command()
+
+        assert not stale.exists()
+        assert list(ssh_dir.glob('.id_key.*')) == []
+
+    def test_work_root_is_private(self, vault_config):
+        """作業領域そのものが 0700 で作られることを確認する。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+
+        VaultService(vault_config)._prepare_ssh_command()
+
+        assert stat.S_IMODE(vault_config.data_dir.stat().st_mode) == 0o700
 
     def test_replaces_a_symlinked_key_path(self, vault_config, tmp_path):
         """鍵の置き場が symlink に差し替えられていても実体を書き換えないことを確認する。"""

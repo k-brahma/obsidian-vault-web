@@ -438,7 +438,9 @@ class TestAccountDeletionVaultWorkspace:
         なく退避物も回収する。
         """
         user, _config, now = scheduled_user_with_workspace
-        leftover = Path(settings.VAULT_DATA_DIR) / '.trash' / f'{user.id}-repo-old-deadbeef'
+        leftover = (
+            Path(settings.VAULT_DATA_DIR) / '.trash' / f'{user.id}__repo__20200101000000__dead'
+        )
         leftover.mkdir(parents=True)
         (leftover / 'id_key').write_text('PRIVATE\n', encoding='utf-8')
 
@@ -449,10 +451,15 @@ class TestAccountDeletionVaultWorkspace:
         assert not leftover.exists()
         assert staged_paths_for_user(user.id) == []
 
-    def test_removes_the_lock_file_after_commit(
+    def test_keeps_the_lock_file(
         self, scheduled_user_with_workspace, settings, django_capture_on_commit_callbacks
     ):
-        """purge の後始末でロックファイルも消すことを確認する。"""
+        """ロックファイルは消さないことを確認する。
+
+        保持者は fd を握っているので排他自体は壊れないが、消した直後に別
+        リクエストが同じパスへ新しい inode を作れてしまい、旧ロックを持った
+        処理と並走できる。空ファイルが残るだけなので残す方を選ぶ。
+        """
         user, _config, now = scheduled_user_with_workspace
         lock_path = Path(settings.VAULT_DATA_DIR) / '.locks' / f'{user.id}.lock'
         lock_path.parent.mkdir(parents=True, exist_ok=True)
@@ -461,7 +468,7 @@ class TestAccountDeletionVaultWorkspace:
         with django_capture_on_commit_callbacks(execute=True):
             perform_due_account_deletions(now=now)
 
-        assert not lock_path.exists()
+        assert lock_path.exists()
 
     def test_works_without_a_vault_config_row(
         self, db, settings, tmp_path, django_capture_on_commit_callbacks

@@ -320,7 +320,7 @@ vault の接続情報は `.env` ではなく DB の `VaultConfig`（ユーザー
 - レスポンスは `GET` と同じ形に `"reset": true|false` を足したもの。
 - 400: 検証エラー（`detail` に理由）。保存済みの `repo_url` が現在の許可ホストから外れている場合も 400（`detail` は `repo_url is no longer allowed: …`）。
 - 409: そのユーザーの同期 / クイックメモが実行中（設定変更は clone を消しうるので排他する）。`DELETE /config/`・`POST /config/deploy-key/`・`POST /config/test/` も同様。
-- 429: レート制限（`{"detail": "too many requests"}`、`Retry-After` に待ち秒数）。`POST /config/deploy-key/`・`POST /config/test/`・`POST /sync/`・`POST /capture/`・`POST /chat/threads/{id}/messages/` に掛かる（本番のみ既定で有効。カウンタは用途ごと・利用者ごとに独立）。
+- 429: レート制限（`{"detail": "too many requests"}`、`Retry-After` に待ち秒数）。`PUT /config/`・`DELETE /config/`・`POST /config/deploy-key/`・`POST /config/test/`・`POST /sync/`・`POST /capture/`・`POST /chat/threads/{id}/messages/` に掛かる（本番のみ既定で有効。カウンタは用途ごと・利用者ごとに独立）。
 - 502: 作業領域（clone・鍵）を消せず設定を変更できなかった（`{"detail": "failed to remove vault workspace"}`）。設定は変更前のまま残る。`DELETE /config/` も同様。
 
 ### `POST /api/vault/config/deploy-key/`

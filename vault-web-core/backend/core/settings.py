@@ -345,6 +345,32 @@ def ensure_local_repos_are_not_allowed_in_production(env: str, allow_local: bool
 
 ensure_local_repos_are_not_allowed_in_production(ENV, VAULT_ALLOW_LOCAL_REPOS)
 
+
+def ensure_atomic_requests_is_disabled(databases: dict | None) -> None:
+    """``ATOMIC_REQUESTS`` が有効なら起動を止める。
+
+    vault の破壊的な操作は「ユーザーロックを取る → ``transaction.atomic()`` →
+    commit で ``on_commit`` の実削除 → ロック解放」の順で直列化している。
+    ``ATOMIC_REQUESTS`` を有効にするとリクエスト全体がさらに外側の transaction に
+    包まれ、**実削除がロック解放後の commit まで遅れて排他が破れる**。
+    気づきにくい壊れ方なので、起動時に落とす。
+
+    :raises ImproperlyConfigured: いずれかの接続で有効になっている場合。
+    """
+    enabled = sorted(
+        alias
+        for alias, options in (databases or {}).items()
+        if (options or {}).get('ATOMIC_REQUESTS')
+    )
+    if enabled:
+        raise ImproperlyConfigured(
+            f'ATOMIC_REQUESTS must stay disabled for {", ".join(enabled)}; '
+            'it delays the vault on_commit cleanup past the user lock'
+        )
+
+
+ensure_atomic_requests_is_disabled(DATABASES)
+
 # OpenAI（embedding 専用。回答生成は Anthropic）
 OPENAI_API_KEY = config('OPENAI_API_KEY', default='')
 OPENAI_EMBEDDING_MODEL = config('OPENAI_EMBEDDING_MODEL', default='text-embedding-3-small')

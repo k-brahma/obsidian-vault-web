@@ -187,7 +187,7 @@ def github_repo_url(service: VaultService) -> str:
 
 @router.post(
     '/sync/',
-    response={200: SyncResultSchema, 409: ErrorSchema, 502: ErrorSchema},
+    response={200: SyncResultSchema, 400: ErrorSchema, 409: ErrorSchema, 502: ErrorSchema},
     throttle=vault_sync_throttle,
 )
 def sync_vault(request):
@@ -197,6 +197,11 @@ def sync_vault(request):
         return Status(200, sync_and_index(service))
     except VaultBusyError:
         raise HttpError(409, BUSY_DETAIL) from None
+    except VaultNotConfiguredError:
+        # ロック取得までの間に設定が消えた（アカウント削除など）
+        raise HttpError(409, NOT_CONFIGURED_DETAIL) from None
+    except VaultConfigError as exc:
+        raise HttpError(400, str(exc)) from None
     except VaultGitError as exc:
         logger.warning('sync failed: %s', exc)
         raise HttpError(502, 'failed to synchronize with the remote repository') from None
@@ -328,6 +333,9 @@ def capture_note(request, payload: CaptureInSchema):
     service = require_service(request)
     try:
         with service.lock():
+            # ロックを取るまでに設定が消えている / 変わっている可能性がある
+            # （ロックファイルは消さない方針なので「取れた＝設定がある」ではない）
+            service.reload_config()
             service.ensure_repo()
             try:
                 service.pull()
@@ -337,6 +345,11 @@ def capture_note(request, payload: CaptureInSchema):
             result = service.create_inbox_note(payload.title, payload.body)
     except VaultBusyError:
         raise HttpError(409, BUSY_DETAIL) from None
+    except VaultNotConfiguredError:
+        # ロック取得までの間に設定が消えた（アカウント削除など）
+        raise HttpError(409, NOT_CONFIGURED_DETAIL) from None
+    except VaultConfigError as exc:
+        raise HttpError(400, str(exc)) from None
     except VaultPathError as exc:
         raise HttpError(400, str(exc)) from None
     except VaultPushError:
@@ -522,6 +535,7 @@ def get_config(request):
         409: ErrorSchema,
         502: ErrorSchema,
     },
+    throttle=vault_config_throttle,
 )
 def put_config(request, payload: VaultConfigInSchema):
     """設定を作成 / 更新する。
@@ -575,7 +589,13 @@ def put_config(request, payload: VaultConfigInSchema):
                 )
 
             if needs_reset:
-                reset_data(config)
+                # 502 に落とすのは reset の失敗だけ。ここを広く囲むと、
+                # 他の VaultError まで「作業領域を消せなかった」に化ける。
+                try:
+                    reset_data(config)
+                except VaultError as exc:
+                    logger.error('failed to remove the vault workspace on reset: %s', exc)
+                    raise HttpError(502, WORKSPACE_REMOVAL_FAILED_DETAIL) from None
 
             config.repo_url = repo_url
             config.branch = branch
@@ -588,11 +608,6 @@ def put_config(request, payload: VaultConfigInSchema):
             body = {**serialize_config(config), 'reset': needs_reset}
     except VaultBusyError:
         raise HttpError(409, BUSY_DETAIL) from None
-    except VaultError as exc:
-        # 旧 clone を退避できなかった。設定を変えずに戻す（索引と作業ツリーが
-        # ちぐはぐな状態にしない）。
-        logger.error('failed to remove the vault workspace on reset: %s', exc)
-        raise HttpError(502, WORKSPACE_REMOVAL_FAILED_DETAIL) from None
 
     return Status(200, body)
 
@@ -623,7 +638,11 @@ def _locked_config(user) -> VaultConfig | None:
     return VaultConfig.objects.select_for_update().filter(user=user).first()
 
 
-@router.delete('/config/', response={204: None, 409: ErrorSchema, 502: ErrorSchema})
+@router.delete(
+    '/config/',
+    response={204: None, 409: ErrorSchema, 502: ErrorSchema},
+    throttle=vault_config_throttle,
+)
 def delete_config(request):
     """設定・鍵・clone・索引を削除する（チャット履歴は残す）。
 
@@ -632,6 +651,7 @@ def delete_config(request):
     作業領域を退避できなかったときは **502 を返して設定行を残す**
     （トランザクションごとロールバックする）。設定だけ消してしまうと、
     ``<VAULT_DATA_DIR>/<user.id>/`` の平文 Deploy Key が持ち主不明のまま残る。
+    削除後に作業領域が残っていた場合（signal 側の失敗を含む）も同じ扱いにする。
     """
     try:
         # ロックは atomic の外側。commit と on_commit の実削除までロックを
@@ -641,13 +661,22 @@ def delete_config(request):
         with user_lock(request.auth), transaction.atomic():
             config = _locked_config(request.auth)
             if config is not None:
-                reset_data(config)
+                # 502 に落とすのは退避の失敗だけに絞る
+                try:
+                    reset_data(config)
+                except VaultError as exc:
+                    logger.error('failed to remove the vault workspace on delete: %s', exc)
+                    raise HttpError(502, WORKSPACE_REMOVAL_FAILED_DETAIL) from None
+
+                data_dir = config.data_dir
                 config.delete()
+                # signal 側は cascade を止めないために失敗を握りつぶす。ここで
+                # 実際に消えたかを確かめ、残っていればロールバックする。
+                if data_dir.exists():
+                    logger.error('the vault workspace is still present after delete')
+                    raise HttpError(502, WORKSPACE_REMOVAL_FAILED_DETAIL)
     except VaultBusyError:
         raise HttpError(409, BUSY_DETAIL) from None
-    except VaultError as exc:
-        logger.error('failed to remove the vault workspace on delete: %s', exc)
-        raise HttpError(502, WORKSPACE_REMOVAL_FAILED_DETAIL) from None
 
     return Status(204, None)
 

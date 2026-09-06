@@ -13,7 +13,7 @@ from datetime import timedelta
 
 from django.core.management.base import BaseCommand
 
-from vault.services import TRASH_RETENTION, sweep_trash
+from vault.services import TRASH_RETENTION, sweep_stale_trash
 
 
 class Command(BaseCommand):
@@ -28,5 +28,5 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args, **options):
-        removed = sweep_trash(max_age=timedelta(hours=options['max_age_hours']))
+        removed = sweep_stale_trash(timedelta(hours=options['max_age_hours']))
         self.stdout.write(self.style.SUCCESS(f'removed={removed}'))

@@ -240,6 +240,12 @@ vault-web/
 - `SyncState` — ユーザーごとに 1 行。`head_commit`、`last_synced_at`、`last_indexed_at`
 - `ChatThread` / `ChatMessage` — AI 相談スレッド（ユーザー単位で複数）。`ChatMessage.sources` に根拠ノートを JSON で持つ
 
+### 削除と排他の規則
+
+- `VaultConfig` とユーザーの削除は **API（`DELETE /api/vault/config/`）かアカウント purge 経由**で行う。ORM や Django shell から直接 `delete()` すると、作業領域の退避失敗が握りつぶされて平文の Deploy Key が残りうる。
+- 作業領域の破壊的削除は `<VAULT_DATA_DIR>/.trash/` へ退避してから commit 後に消す。ロールバックされた場合は `.trash` に残る（`vault_trash_sweep` が回収）。
+- `ATOMIC_REQUESTS` は使わない（起動時に `ImproperlyConfigured` で拒否）。有効にすると `on_commit` の実削除がユーザーロック解放後に遅れ、排他が崩れる。
+
 ### パスの安全規則（`VaultService` で必ず検査する）
 
 - 相対パスのみ。`..`、絶対パス、`\`、symlink を拒否

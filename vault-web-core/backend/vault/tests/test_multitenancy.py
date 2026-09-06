@@ -20,9 +20,13 @@ from django.core.management import call_command
 from django.db import transaction
 from django.test import Client
 from django.utils import timezone
+from ninja.errors import Throttled
 
 from accounts.account_deletion import purge_vault_workspace
+from core.urls import throttled_handler
 from vault import api as vault_api
+from vault import services as vault_services
+from vault import signals as vault_signals
 from vault.indexer import full_reindex, sync_and_index
 from vault.migration_helpers import AmbiguousVaultOwnerError, assign_legacy_rows
 from vault.models import ChatThread, Note, NoteChunk, SyncState, VaultConfig
@@ -33,10 +37,13 @@ from vault.services import (
     generate_deploy_key,
     get_vault_service,
     reset_data,
+    stage_for_removal,
     staged_paths_for_user,
-    sweep_trash,
+    sweep_stale_trash,
+    sweep_user_trash,
     trash_root,
     user_lock,
+    user_lock_by_id,
 )
 from vault.tests.conftest import make_bare_repo, make_vault_config
 from vault.throttling import SettingsRateThrottle
@@ -1006,33 +1013,68 @@ class TestVaultTrashSweep:
     失敗したままログだけで終わらせない、という担保。
     """
 
-    def _stage(self, vault_env, name: str, *, age: timedelta = timedelta()) -> Path:
-        """``.trash`` に退避物を 1 つ作る（``age`` だけ古い mtime にする）。"""
-        entry = trash_root() / name
-        entry.mkdir(parents=True)
-        (entry / 'id_key').write_text('PRIVATE\n', encoding='utf-8')
-        if age:
-            old = (timezone.now() - age).timestamp()
-            os.utime(entry, (old, old))
-        return entry
+    def _stage_real(self, vault_env, user_id, *, name: str = 'repo') -> Path:
+        """実際に ``stage_for_removal`` を通して退避物を作る。
 
-    def test_removes_entries_older_than_the_retention(self, vault_env):
-        """猶予を過ぎたものだけを消すことを確認する。"""
-        stale = self._stage(vault_env, 'someone-repo-old-1111', age=timedelta(hours=48))
-        fresh = self._stage(vault_env, 'someone-repo-new-2222', age=timedelta(hours=1))
+        ``os.utime`` で mtime を捏造しないのが肝。``os.rename`` は inode の
+        mtime を更新しないので、**中身が古いまま退避されたばかりの作業ツリー**
+        という実際の状態を再現する。
+        """
+        source = Path(settings.VAULT_DATA_DIR) / str(user_id) / name
+        source.mkdir(parents=True, exist_ok=True)
+        (source / 'id_key').write_text('PRIVATE\n', encoding='utf-8')
+        # rename では引き継がれる「古い mtime」を明示的に作る
+        old = (timezone.now() - timedelta(days=30)).timestamp()
+        os.utime(source, (old, old))
+        staged = stage_for_removal(source, user_id=user_id)
+        assert staged is not None
+        return staged
 
-        removed = sweep_trash()
+    def test_freshly_staged_entries_survive_the_sweep(self, vault_env, user):
+        """退避した直後のものは cron の掃除で消えないことを確認する。
+
+        保持判定に mtime を使うと、``os.rename`` が mtime を更新しないせいで
+        「退避直後なのに 24 時間超」と誤判定して即消え、ロールバック復旧が
+        成立しなくなる。
+        """
+        staged = self._stage_real(vault_env, user.id)
+
+        removed = sweep_stale_trash()
+
+        assert removed == 0
+        assert staged.exists()
+
+    def test_removes_entries_older_than_the_retention(self, vault_env, user):
+        """猶予を過ぎたものは消すことを確認する。"""
+        staged = self._stage_real(vault_env, user.id)
+
+        removed = sweep_stale_trash(timedelta(hours=24), now=timezone.now() + timedelta(days=2))
 
         assert removed == 1
-        assert not stale.exists()
-        assert fresh.exists()
+        assert not staged.exists()
 
-    def test_removes_the_callers_own_entries_regardless_of_age(self, vault_env, user):
-        """自分の退避物は新しくても消すことを確認する。"""
-        mine = self._stage(vault_env, f'{user.id}-repo-new-3333')
-        theirs = self._stage(vault_env, 'other-repo-new-4444')
+    def test_stale_sweep_skips_a_busy_user(self, vault_env, user):
+        """持ち主のロックが取れないエントリは触らないことを確認する。
 
-        removed = sweep_trash(user_id=user.id)
+        まだ commit していない退避物（ロールバックすれば復旧に使う）を
+        横から消さないため。
+        """
+        staged = self._stage_real(vault_env, user.id)
+
+        with user_lock_by_id(user.id):
+            removed = sweep_stale_trash(
+                timedelta(hours=24), now=timezone.now() + timedelta(days=2)
+            )
+
+        assert removed == 0
+        assert staged.exists()
+
+    def test_user_sweep_only_touches_its_own_entries(self, vault_env, user, other_user):
+        """自分の分だけを消し、他ユーザーの退避物には触らないことを確認する。"""
+        mine = self._stage_real(vault_env, user.id)
+        theirs = self._stage_real(vault_env, other_user.id)
+
+        removed = sweep_user_trash(user.id)
 
         assert removed == 1
         assert not mine.exists()
@@ -1040,41 +1082,150 @@ class TestVaultTrashSweep:
 
     def test_is_a_no_op_without_a_trash_directory(self, vault_env):
         """``.trash`` が無ければ何もしないことを確認する。"""
-        assert sweep_trash() == 0
+        assert sweep_stale_trash() == 0
+        assert sweep_user_trash('nobody') == 0
 
-    def test_sync_sweeps_the_callers_leftovers(self, service, user, vault_env):
-        """同期のたびに自分の残骸が回収されることを確認する。
+    def test_sync_sweeps_only_the_callers_leftovers(
+        self, service, user, other_user, vault_env
+    ):
+        """同期は自分の残骸だけを回収することを確認する。
 
-        定期ジョブを組まなくても、使っている限り片付く経路。
+        他ユーザーの分まで消すと、別リクエストが commit 前に退避したものを
+        横から奪ってしまう。
         """
-        leftover = self._stage(vault_env, f'{user.id}-repo-old-5555')
+        mine = self._stage_real(vault_env, user.id, name='old-repo')
+        theirs = self._stage_real(vault_env, other_user.id, name='old-repo')
 
         sync_and_index(service, embed=False)
 
-        assert not leftover.exists()
+        assert not mine.exists()
+        assert theirs.exists()
 
-    def test_management_command_reports_the_count(self, vault_env):
+    def test_management_command_reports_the_count(self, vault_env, user):
         """``vault_trash_sweep`` が件数だけを出すことを確認する。"""
-        self._stage(vault_env, 'someone-repo-old-6666', age=timedelta(hours=48))
+        self._stage_real(vault_env, user.id)
+        out = StringIO()
+
+        call_command('vault_trash_sweep', '--max-age-hours', '0', stdout=out)
+
+        assert 'removed=1' in out.getvalue()
+
+    def test_management_command_honours_the_max_age(self, vault_env, user):
+        """``--max-age-hours`` で猶予を変えられることを確認する。"""
+        staged = self._stage_real(vault_env, user.id)
         out = StringIO()
 
         call_command('vault_trash_sweep', stdout=out)
 
-        assert 'removed=1' in out.getvalue()
+        assert 'removed=0' in out.getvalue()
+        assert staged.exists()
 
-    def test_management_command_honours_the_max_age(self, vault_env):
-        """``--max-age-hours`` で猶予を変えられることを確認する。"""
-        recent = self._stage(vault_env, 'someone-repo-2h-7777', age=timedelta(hours=2))
-        out = StringIO()
+    def test_trash_directory_is_private(self, vault_env, user):
+        """``.trash`` が 0700 で作られることを確認する（平文の鍵が入るため）。"""
+        self._stage_real(vault_env, user.id)
 
-        call_command('vault_trash_sweep', '--max-age-hours', '1', stdout=out)
+        assert stat.S_IMODE(trash_root().stat().st_mode) == 0o700
 
-        assert 'removed=1' in out.getvalue()
-        assert not recent.exists()
+    def test_refuses_a_symlinked_trash_root(self, vault_env, tmp_path, user):
+        """``.trash`` 自体が symlink なら掃除を拒否することを確認する。"""
+        outside = tmp_path / 'outside-trash'
+        outside.mkdir()
+        trash_root().parent.mkdir(parents=True, exist_ok=True)
+        try:
+            trash_root().symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip('symlink is not supported in this environment')
+
+        with pytest.raises(VaultError, match='symlink'):
+            sweep_stale_trash()
+
+    def test_removes_a_symlink_left_in_the_trash(self, vault_env, tmp_path, user):
+        """``.trash`` に紛れた symlink そのものを消せることを確認する。
+
+        リンク先で封じ込めを判定すると「外を指しているので触れない」となり、
+        退会処理が永久に失敗する。
+        """
+        outside = tmp_path / 'link-target'
+        outside.mkdir()
+        trash = trash_root()
+        trash.mkdir(parents=True, exist_ok=True)
+        entry = trash / f'{user.id}__repo__20200101000000__abcd1234'
+        try:
+            entry.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip('symlink is not supported in this environment')
+
+        removed = sweep_user_trash(user.id)
+
+        assert removed == 1
+        assert not entry.is_symlink()
+        assert outside.exists()
+
+
+class TestResetDataIsAllOrNothing:
+    """途中まで退避して失敗した状態を残さないことを確認する。"""
+
+    def test_restores_earlier_moves_when_a_later_one_fails(
+        self, service, vault_config, monkeypatch
+    ):
+        """2 つ目の退避で失敗したら 1 つ目を元に戻すことを確認する。
+
+        clone だけ ``.trash`` に移って DB はロールバック、という食い違いを
+        残さない。
+        """
+        calls = {'n': 0}
+        real_stage = vault_services.stage_for_removal
+
+        def _fail_on_second(path, *, user_id):
+            calls['n'] += 1
+            if calls['n'] == 2:
+                raise VaultError('cannot move ssh')
+            return real_stage(path, user_id=user_id)
+
+        monkeypatch.setattr(vault_services, 'stage_for_removal', _fail_on_second)
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        VaultService(vault_config)._prepare_ssh_command()
+
+        with pytest.raises(VaultError):
+            reset_data(vault_config)
+
+        # 1 つ目（clone）が元の場所へ戻っている
+        assert (vault_config.clone_dir / '.git').exists()
+        assert staged_paths_for_user(vault_config.user_id) == []
+
+    def test_stages_the_data_dir_itself_too(self, service, vault_config):
+        """clone / ssh を抜いた残りも置き去りにしないことを確認する。"""
+        (vault_config.data_dir / 'stray.txt').write_text('x', encoding='utf-8')
+
+        reset_data(vault_config)
+
+        assert not vault_config.data_dir.exists()
 
 
 class TestVaultConfigDeleteFailureIsVisible:
     """作業領域を消せなかったときに、設定だけ消えないことを確認する。"""
+
+    def test_returns_502_when_the_workspace_survives_the_delete(
+        self, client, auth_headers, service, vault_config, user, monkeypatch
+    ):
+        """削除後に作業領域が残っていたら 502 にすることを確認する。
+
+        signal 側は cascade を止めないために失敗を握りつぶすので、API 側で
+        実際に消えたかを確かめないと「204 なのに平文の鍵が残る」になる。
+        """
+        # reset_data を何もしない実装に差し替えて「消えなかった」状況を作る
+        monkeypatch.setattr(
+            vault_api, 'reset_data', lambda config: {'notes': 0, 'sync_states': 0}
+        )
+        monkeypatch.setattr(vault_signals, 'stage_workspace_for_removal', lambda user_id: None)
+
+        response = client.delete('/api/vault/config/', **auth_headers)
+
+        assert response.status_code == 502
+        assert response.json()['detail'] == 'failed to remove vault workspace'
+        assert VaultConfig.objects.filter(user=user).exists()
+        assert vault_config.data_dir.exists()
 
     def test_returns_502_and_keeps_the_config(
         self, client, auth_headers, service, vault_config, user, monkeypatch
@@ -1644,6 +1795,24 @@ class TestVaultConfigThrottle:
         assert response.status_code == 429
         assert int(response['Retry-After']) >= 1
 
+    def test_retry_after_rounds_up(self):
+        """``Retry-After`` を切り上げることを確認する。
+
+        切り捨てると、指示どおり待ったのにまだ 429 が返る。
+        """
+        response = throttled_handler(None, Throttled(1.1))
+
+        assert response.status_code == 429
+        assert response['Retry-After'] == '2'
+
+    def test_retry_after_is_at_least_one_second(self):
+        """1 秒未満でも 1 を返すことを確認する。"""
+        assert throttled_handler(None, Throttled(0.2))['Retry-After'] == '1'
+
+    def test_no_retry_after_without_a_wait(self):
+        """待ち時間が無ければヘッダを付けないことを確認する。"""
+        assert 'Retry-After' not in throttled_handler(None, Throttled(None))
+
     def test_sync_capture_and_chat_have_their_own_limits(
         self, client, auth_headers, service, settings, user, monkeypatch
     ):
@@ -1736,6 +1905,44 @@ class TestSettingsRateThrottleConcurrency:
         # 2 回目はそれぞれ自分の上限に当たる
         assert throttle.allow_request(_FakeThrottleRequest('a')) is False
         assert throttle.allow_request(_FakeThrottleRequest('b')) is False
+
+    def test_wait_is_isolated_per_context(self, settings):
+        """``wait()`` が呼び出しコンテキストごとに独立していることを確認する。
+
+        ninja は allow_request のあと同じインスタンスの wait() を呼ぶ。共有
+        インスタンスに直前の判定を持たせると、並行リクエストで他人の待ち時間を
+        返しうる。ContextVar なら各コンテキストが自分の判定だけを見る。
+        """
+        settings.THROTTLE_VAULT_CONFIG_RATE = '1/m'
+        throttle = SettingsRateThrottle('THROTTLE_VAULT_CONFIG_RATE', 'wait-isolation-probe')
+        observed = {}
+        entered = threading.Event()
+        released = threading.Event()
+
+        def _blocked_user():
+            # 上限に当たる側。wait() を読む前に、別コンテキストで判定を走らせる
+            throttle.allow_request(_FakeThrottleRequest('blocked'))
+            assert throttle.allow_request(_FakeThrottleRequest('blocked')) is False
+            entered.set()
+            released.wait(timeout=10)
+            observed['blocked_wait'] = throttle.wait()
+
+        def _fresh_user():
+            entered.wait(timeout=10)
+            # こちらは 1 回目なので通り、wait() は None 相当
+            assert throttle.allow_request(_FakeThrottleRequest('fresh')) is True
+            observed['fresh_wait'] = throttle.wait()
+            released.set()
+
+        threads = [threading.Thread(target=_blocked_user), threading.Thread(target=_fresh_user)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=15)
+
+        # 上限に当たった側は自分の待ち時間を保ったまま（相手の判定に潰されない）
+        assert observed['blocked_wait'] > 0
+        assert observed['fresh_wait'] is None or observed['fresh_wait'] > 0
 
     def test_disabled_rate_lets_everything_through(self, settings):
         """レートが空なら判定そのものを行わないことを確認する。"""

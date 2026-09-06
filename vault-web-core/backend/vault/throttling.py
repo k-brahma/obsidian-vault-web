@@ -14,7 +14,7 @@ django-ninja の throttle はデコレート時にインスタンスが確定し
 分けてカウンタを独立させる。
 """
 
-import threading
+from contextvars import ContextVar
 
 from django.conf import settings
 from ninja.throttling import AuthRateThrottle, BaseThrottle
@@ -32,22 +32,23 @@ class SettingsRateThrottle(BaseThrottle):
         self.setting_name = setting_name
         self.scope = scope
         # ninja は allow_request が False のあと、同じインスタンスの wait() を
-        # 呼ぶ。使い捨て throttle をスレッドごとに引き継ぐため thread local に置く。
-        self._local = threading.local()
+        # 呼ぶ。使い捨て throttle の引き継ぎ先は ContextVar にする。thread local と
+        # 違い、async ハンドラや同一スレッド上の別コンテキストでも取り違えない。
+        self._current: ContextVar = ContextVar(f'vault_throttle_{scope}', default=None)
 
     def allow_request(self, request) -> bool:
         """現在の設定値でレート判定する（空なら制限しない）。"""
-        self._local.throttle = None
+        self._current.set(None)
         rate = getattr(settings, self.setting_name, '') or ''
         if not rate:
             return True
 
         throttle = AuthRateThrottle(rate)
         throttle.scope = self.scope
-        self._local.throttle = throttle
+        self._current.set(throttle)
         return throttle.allow_request(request)
 
     def wait(self):
         """直前の判定に使った throttle の推奨待ち時間（秒）を返す。"""
-        throttle = getattr(self._local, 'throttle', None)
+        throttle = self._current.get()
         return throttle.wait() if throttle is not None else None
