@@ -264,6 +264,8 @@ def ensure_private_dir(path: Path) -> Path:
     ``chmod`` を通す。配下に平文の Deploy Key と vault 全文が入るため、
     他ユーザーから覗ける状態にしない。
     """
+    if path.is_symlink():
+        raise VaultError(f'{path.name} must not be a symlink')
     path.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(path, 0o700)
     return path
@@ -324,12 +326,14 @@ def parse_trash_entry(name: str) -> tuple[str | None, datetime | None]:
     return user_id or None, staged_at
 
 
-def _staged_at(entry: Path) -> datetime:
-    """退避時刻を返す（名前から取れなければ mtime にフォールバック）。"""
+def _staged_at(entry: Path) -> datetime | None:
+    """退避時刻を返す。名前から取れなければ ``None``（＝掃除の対象にしない）。
+
+    mtime にはフォールバックしない。``os.rename`` は inode の mtime を変えないので、
+    退避したばかりでも中身の古い mtime で「猶予超過」と誤認してしまう。
+    """
     _user_id, staged_at = parse_trash_entry(entry.name)
-    if staged_at is not None:
-        return staged_at
-    return datetime.fromtimestamp(entry.lstat().st_mtime, tz=dt_timezone.utc)
+    return staged_at
 
 
 def stage_for_removal(path: Path, *, user_id) -> Path | None:
@@ -353,11 +357,14 @@ def stage_for_removal(path: Path, *, user_id) -> Path | None:
     target = trash / _trash_entry_name(user_id, path.name, now=now)
     try:
         os.rename(path, target)
-        # rename は inode の mtime を変えない。保持期間の判定は名前の stamp を
-        # 見るが、mtime も揃えておくと外から見たときに紛れない。
-        os.utime(target, None)
     except OSError as exc:
         raise VaultError(f'failed to move {path.name} out of the way') from exc
+    # rename は inode の mtime を変えない。保持期間の判定は名前の stamp が正本なので
+    # ここは見た目を揃えるだけの best-effort（失敗しても退避は成立している）。
+    try:
+        os.utime(target, None)
+    except OSError:
+        logger.warning('could not touch the staged path %s', target.name)
     return target
 
 
@@ -392,6 +399,8 @@ def _iter_trash_entries():
         raise VaultError('the vault trash directory must not be a symlink')
     if not trash.is_dir():
         return []
+    # 旧版が 0755 で作った .trash も、読むたびに締め直す（平文の鍵と vault 全文が入る）
+    os.chmod(trash, 0o700)
     return sorted(trash.iterdir())
 
 
@@ -403,21 +412,26 @@ def staged_paths_for_user(user_id) -> list[Path]:
     ]
 
 
-def sweep_user_trash(user_id) -> int:
-    """**自分の**退避物だけを掃除する（リクエスト経路用）。
+def sweep_user_trash(user_id, max_age: timedelta = TRASH_RETENTION, *, now=None) -> int:
+    """**自分の**退避物のうち、猶予を過ぎたものだけを掃除する（リクエスト経路用）。
 
     同期のたびに呼ぶので、他人の退避物には触らない。他ユーザーの分まで消すと、
     別リクエストがまだ commit していない退避物（ロールバックすれば復旧に使う）
-    を横から奪ってしまう。
+    を横から奪ってしまう。自分の分でも **猶予内のものは残す**。設定変更が
+    ロールバックした直後に同期すると、復旧に使える退避物を自分で消してしまうため。
 
     :return: 消せた件数。
     """
+    cutoff = (now or timezone.now()) - max_age
     removed = 0
     for entry in staged_paths_for_user(user_id):
         try:
             _assert_within_data_root(entry)
-        except VaultError:
-            logger.error('skipping a staged path outside the data root: %s', entry)
+            staged_at = _staged_at(entry)
+        except (OSError, VaultError):
+            logger.error('skipping a staged path that cannot be inspected: %s', entry)
+            continue
+        if staged_at is None or staged_at > cutoff:
             continue
         if _remove_path(entry):
             removed += 1
@@ -443,7 +457,9 @@ def sweep_stale_trash(max_age: timedelta = TRASH_RETENTION, *, now=None) -> int:
     for entry in _iter_trash_entries():
         try:
             _assert_within_data_root(entry)
-            if _staged_at(entry) > cutoff:
+            staged_at = _staged_at(entry)
+            if staged_at is None or staged_at > cutoff:
+                # 名前から退避時刻が取れないものは消さない（mtime に頼ると誤削除するため）
                 continue
         except (OSError, VaultError):
             logger.error('failed to inspect a staged vault path: %s', entry, exc_info=True)

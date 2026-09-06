@@ -31,6 +31,7 @@ from vault.indexer import full_reindex, sync_and_index
 from vault.migration_helpers import AmbiguousVaultOwnerError, assign_legacy_rows
 from vault.models import ChatThread, Note, NoteChunk, SyncState, VaultConfig
 from vault.services import (
+    TRASH_NAME_SEPARATOR,
     VaultBusyError,
     VaultError,
     VaultService,
@@ -1074,11 +1075,37 @@ class TestVaultTrashSweep:
         mine = self._stage_real(vault_env, user.id)
         theirs = self._stage_real(vault_env, other_user.id)
 
-        removed = sweep_user_trash(user.id)
+        removed = sweep_user_trash(user.id, now=timezone.now() + timedelta(days=2))
 
         assert removed == 1
         assert not mine.exists()
         assert theirs.exists()
+
+    def test_user_sweep_keeps_fresh_entries_for_recovery(self, vault_env, user):
+        """退避したばかりの自分の分は消さないことを確認する。
+
+        設定変更がロールバックした直後に同期しても、復旧に使う退避物を
+        自分で消してしまわないため。判定は名前の stamp で行い、rename で
+        古いまま残る mtime には頼らない。
+        """
+        staged = self._stage_real(vault_env, user.id)
+
+        removed = sweep_user_trash(user.id)
+
+        assert removed == 0
+        assert staged.exists()
+
+    def test_entries_without_a_parsable_stamp_are_left_alone(self, vault_env, user):
+        """名前から退避時刻が取れないエントリは、古い mtime でも消さないことを確認する。"""
+        trash = trash_root()
+        trash.mkdir(parents=True, exist_ok=True)
+        legacy = trash / f'{user.id}-legacy'
+        legacy.mkdir()
+        old = (timezone.now() - timedelta(days=30)).timestamp()
+        os.utime(legacy, (old, old))
+
+        assert sweep_stale_trash(now=timezone.now() + timedelta(days=2)) == 0
+        assert legacy.exists()
 
     def test_is_a_no_op_without_a_trash_directory(self, vault_env):
         """``.trash`` が無ければ何もしないことを確認する。"""
@@ -1095,11 +1122,18 @@ class TestVaultTrashSweep:
         """
         mine = self._stage_real(vault_env, user.id, name='old-repo')
         theirs = self._stage_real(vault_env, other_user.id, name='old-repo')
+        fresh = self._stage_real(vault_env, user.id, name='fresh-repo')
+        # 自分の古い退避物だけが対象。名前の stamp を猶予超過に書き換えて「古い」状態を作る
+        parts = mine.name.split(TRASH_NAME_SEPARATOR)
+        parts[2] = '20200101000000'
+        aged = mine.with_name(TRASH_NAME_SEPARATOR.join(parts))
+        mine.rename(aged)
 
         sync_and_index(service, embed=False)
 
-        assert not mine.exists()
+        assert not aged.exists()
         assert theirs.exists()
+        assert fresh.exists()
 
     def test_management_command_reports_the_count(self, vault_env, user):
         """``vault_trash_sweep`` が件数だけを出すことを確認する。"""
