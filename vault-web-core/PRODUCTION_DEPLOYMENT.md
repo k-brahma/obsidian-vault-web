@@ -58,6 +58,7 @@ Google OAuth は第1段階では未設定でよい（email/password + MFA でロ
 7. ログイン後に `/settings/account` で MFA（TOTP）を有効にする
 
 ## 運用
+- backend は非 root（`appuser`）で動く。`/vault-data` ボリュームは Dockerfile で `appuser` 所有にしてあるが、古いイメージで作られたボリュームが root 所有のままなら `docker compose exec -u root backend chown -R appuser:appuser /vault-data` で直す
 - **backend / frontend を再ビルド・再起動したら nginx-proxy も再起動する**（upstream の IP キャッシュ）
 - vault の clone は volume `vault_repo`（`/vault-data`）にある。`docker compose down -v` は絶対に使わない
 - PC 側で main に push したあと、Web で「同期」を押せば差分だけ再インデックスされる（Webhook は第5段階で追加予定）
