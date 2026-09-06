@@ -233,7 +233,7 @@ vault-web/
 
 ## Domain Model (vault app)
 
-- `VaultConfig` — 1 ユーザー分の vault 接続設定（`repo_url`、`branch`、commit author、`inbox_dir`、`index_exclude_dirs`、Deploy Key）。**設定の正本はここで、`.env` ではない。** clone は `<VAULT_DATA_DIR>/<user.id>/repo`、鍵は `.../ssh/`、ロックは `.../vault.lock`。
+- `VaultConfig` — 1 ユーザー分の vault 接続設定（`repo_url`、`branch`、commit author、`inbox_dir`、`index_exclude_dirs`、Deploy Key）。**設定の正本はここで、`.env` ではない。** clone は `<VAULT_DATA_DIR>/<user.id>/repo`、鍵は `.../ssh/`、ロックは `<VAULT_DATA_DIR>/.locks/<user.id>.lock`。
 - `VaultService`（`vault/services.py`）— `VaultConfig` を 1 つ受け取り、git 操作（clone / fetch / pull / commit / push、`GIT_SSH_COMMAND` で Deploy Key を使う）、パス検証、ノート読み出し、Inbox への新規ファイル追加を行う。**API・indexer・管理コマンドはすべてこれを経由する。**
 - `Note` — インデックスされたノート 1 件。`user` FK、`path`（`(user, path)` で一意）、`title`、`frontmatter`（JSON）、`body`、`content_hash`、`size`、`modified_at`、`wikilinks`（JSON の配列）
 - `NoteChunk` — 見出し単位のチャンク。`note` FK、`ordinal`、`heading`、`content`、`embedding`（pgvector、1536 次元。embedding 未生成なら NULL）
@@ -249,6 +249,7 @@ vault-web/
 - Inbox への書き込みは、途中のディレクトリが symlink でないことを 1 段ずつ確認し、`O_CREAT|O_EXCL|O_NOFOLLOW` で作る（リポジトリ側に仕込まれた symlink で他テナントの領域へ書けないようにする）
 - 利用者を消すと `VaultConfig` の `pre_delete`（`vault/signals.py`）が `transaction.on_commit` で `<VAULT_DATA_DIR>/<user.id>/` を消す。volume に平文の Deploy Key を残さない（ロールバックされた削除では消さない）
 - 排他ロックは `<VAULT_DATA_DIR>/.locks/<user.id>.lock`。作業領域の**外**に置くのは、設定削除で保持中のロックファイルごと消えると排他が破れるため（`flock` は inode に紐づく）
+- 破壊的な削除（設定削除・アカウント削除・repo 変更時の reset）は、まず `<VAULT_DATA_DIR>/.trash/<user.id>-*` へ `os.rename` で退避し、実削除は `transaction.on_commit` で行う。DB がロールバックしたときにノートだけ失わないため。取り残しは同期のたびと `manage.py vault_trash_sweep` で回収する
 - 保存済みの `repo_url` は git に渡す直前にもう一度 allowlist を確認する（設定を締めた後に古い値が使われないように）
 - **今後の課題**: `known_hosts` は `StrictHostKeyChecking=accept-new`（初回接続を信頼する TOFU）。allowlist ホストの公開鍵を同梱して `StrictHostKeyChecking=yes` にするのが望ましい
 
@@ -348,7 +349,7 @@ vault の接続情報（リポジトリ URL・branch・commit author・Deploy Ke
 - `VAULT_DATA_DIR` — clone・鍵・ロックを置く親ディレクトリ（compose が `/vault-data` を渡す）
 - `VAULT_ALLOWED_GIT_HOSTS` — clone を許可する git ホスト（既定 `github.com,gitlab.com,bitbucket.org,codeberg.org`）。自前の git ホストを使うときだけ足す
 - `VAULT_ALLOW_LOCAL_REPOS` — ローカルパスの clone 元を許すか（既定 `False`）。テスト専用の逃げ道で、**本番では有効化しない**
-- `THROTTLE_VAULT_CONFIG_RATE` / `THROTTLE_VAULT_SYNC_RATE` / `THROTTLE_VAULT_CHAT_RATE` — 鍵生成・接続テスト / 同期 / チャット送信のレート制限（PROD 既定 `10/m` / `6/m` / `20/m`、それ以外は無効）
+- `THROTTLE_VAULT_CONFIG_RATE` / `THROTTLE_VAULT_SYNC_RATE` / `THROTTLE_VAULT_CAPTURE_RATE` / `THROTTLE_VAULT_CHAT_RATE` — 鍵生成・接続テスト / 同期 / クイックメモ / チャット送信のレート制限（PROD 既定 `10/m` / `6/m` / `10/m` / `20/m`、それ以外は無効）
 
 ## Frontend Coding Rules
 - frontend を変更する前に `vault-web-core/frontend-sveltekit/CODING_POLICY.md` を確認すること。

@@ -323,8 +323,27 @@ VAULT_ALLOWED_GIT_HOSTS = config(
 )
 # ローカルパスの clone 元を許すか。tmp_path の bare リポジトリを使うテストのための
 # 逃げ道で、通常は False。True にすると git 経由でサーバ内の任意リポジトリを
-# 読めてしまうため、本番では絶対に有効化しない。
+# 読めてしまうため、本番では起動時に弾く。
 VAULT_ALLOW_LOCAL_REPOS = config('VAULT_ALLOW_LOCAL_REPOS', default=False, cast=bool)
+
+
+def ensure_local_repos_are_not_allowed_in_production(env: str, allow_local: bool) -> None:
+    """本番で ``VAULT_ALLOW_LOCAL_REPOS`` が有効なら起動を止める。
+
+    設定ミスで有効になると、``repo_url`` にサーバ内の任意パスを入れて git 経由で
+    中身を読めてしまう。「気づかないまま動き続ける」ことを防ぐため、警告ではなく
+    起動失敗にする。
+
+    :raises ImproperlyConfigured: 本番で有効になっている場合。
+    """
+    if env.upper() == 'PROD' and allow_local:
+        raise ImproperlyConfigured(
+            'VAULT_ALLOW_LOCAL_REPOS must stay disabled in production; '
+            'it lets repo_url point at local paths on the server'
+        )
+
+
+ensure_local_repos_are_not_allowed_in_production(ENV, VAULT_ALLOW_LOCAL_REPOS)
 
 # OpenAI（embedding 専用。回答生成は Anthropic）
 OPENAI_API_KEY = config('OPENAI_API_KEY', default='')
@@ -423,6 +442,10 @@ THROTTLE_VAULT_CONFIG_RATE = config(
 # 同期は git fetch と再インデックスを伴い重い。正規利用でも押されるので緩め。
 THROTTLE_VAULT_SYNC_RATE = config(
     'THROTTLE_VAULT_SYNC_RATE', default='6/m' if ENV == 'PROD' else ''
+)
+# クイックメモは commit と push を伴い、リモートに履歴を残す。
+THROTTLE_VAULT_CAPTURE_RATE = config(
+    'THROTTLE_VAULT_CAPTURE_RATE', default='10/m' if ENV == 'PROD' else ''
 )
 # チャット送信は Anthropic の課金につながるため、暴走を止める意味で上限を置く。
 THROTTLE_VAULT_CHAT_RATE = config(

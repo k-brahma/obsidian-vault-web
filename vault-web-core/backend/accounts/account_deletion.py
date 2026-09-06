@@ -14,7 +14,6 @@
 
 import logging
 import secrets
-import shutil
 from datetime import timedelta
 from hashlib import sha256
 
@@ -22,8 +21,15 @@ from django.core.files.storage import default_storage
 from django.db import transaction
 from django.utils import timezone
 
-from vault.models import VaultConfig
-from vault.services import VaultBusyError, user_lock
+from vault.services import (
+    VaultBusyError,
+    VaultError,
+    purge_staged,
+    remove_user_lock_file,
+    stage_workspace_for_removal,
+    staged_paths_for_user,
+    user_lock_by_id,
+)
 
 from .models import AccountDeletionAuditLog, AccountDeletionRequest, CustomUser
 
@@ -319,37 +325,42 @@ def purge_vault_workspace(user: CustomUser) -> bool:
     """そのユーザーの vault 作業領域（clone と Deploy Key）を volume から消す。
 
     ``default_storage`` ではなくサーバのディスク上にあるため
-    :func:`collect_account_file_names` の経路には乗らない。行が消えたあとでは
-    ``<VAULT_DATA_DIR>/<user.id>/`` が誰のものか辿れなくなるので、**ユーザーを
-    消す前に**呼ぶ。
+    :func:`collect_account_file_names` の経路には乗らない。**場所は
+    ``<VAULT_DATA_DIR>/<user.id>/`` と ID だけで決まる**ので、``VaultConfig`` の
+    行が既に消えていても（設定を消してからアカウントを消した場合など）取り残さ
+    ない。
 
-    **消せなかったら例外にする。** 握りつぶすと「アカウントは消えたのに平文の
-    Deploy Key が volume に残る」状態を成功として記録してしまう。呼び出し元は
-    purge を失敗として監査ログに残し、ユーザー行を残したまま次回に再試行する。
+    ディレクトリは ``.trash`` へ ``os.rename`` で退避し、実削除は commit 後に
+    回す。**退避に失敗したら例外にする。** 握りつぶすと「アカウントは消えたのに
+    平文の Deploy Key が volume に残る」状態を成功として記録してしまう。
+    呼び出し元は purge を失敗として監査ログに残し、ユーザー行を残したまま次回に
+    再試行する。
 
-    :return: 消すべきディレクトリがあり、実際に消せたら ``True``。無ければ
+    :return: 退避すべきディレクトリがあり、実際に退避できたら ``True``。無ければ
         ``False``（消すものが無かった、の意味）。
-    :raises VaultWorkspacePurgeError: 削除に失敗した / 残骸が残った場合。
+    :raises VaultWorkspacePurgeError: 退避に失敗した場合。
     """
-    config = VaultConfig.objects.filter(user=user).first()
-    if config is None:
-        return False
-
-    data_dir = config.data_dir
-    if not data_dir.exists():
-        return False
-
     try:
-        shutil.rmtree(data_dir)
-    except OSError as exc:
+        stage_workspace_for_removal(user.id)
+    except (VaultError, OSError) as exc:
         raise VaultWorkspacePurgeError(
             f'failed to remove the vault workspace for account {user.id}'
         ) from exc
 
-    if data_dir.exists():
-        raise VaultWorkspacePurgeError(
-            f'vault workspace still present after removal for account {user.id}'
-        )
+    # 過去の削除で ``.trash`` に取り残された分もここで回収する（消し忘れると
+    # 持ち主のいない平文 Deploy Key が残り続ける）。
+    user_id = user.id
+    staged = staged_paths_for_user(user_id)
+    if not staged:
+        return False
+
+    # 実削除は commit 後に回す。ここで消すと、後続の DB 失敗でロールバック
+    # したときに作業ツリーだけが戻らない。
+    def _cleanup():
+        purge_staged(staged)
+        remove_user_lock_file(user_id)
+
+    transaction.on_commit(_cleanup)
     return True
 
 
@@ -405,11 +416,15 @@ def _purge_single_account(user_id, now) -> str:
     利用者の同期・クイックメモが動いている最中に走らせない。ロックを取れなければ
     今回は ``failed`` として次回のジョブに回す。
 
+    ロックは ``transaction.atomic()`` の**外側**で取る。内側だと commit と
+    ``on_commit`` の実削除がロック解放後に走り、その隙間に別リクエストが同じ
+    ロックを取れてしまう。
+
     :return: ``'purged'`` / ``'skipped'`` / ``'failed'``
     """
     user_id_text = str(user_id)
     try:
-        with transaction.atomic():
+        with user_lock_by_id(user_id), transaction.atomic():
             user = CustomUser.objects.select_for_update().filter(id=user_id).first()
             if user is None:
                 return 'skipped'
@@ -420,12 +435,10 @@ def _purge_single_account(user_id, now) -> str:
             record_audit(user_id_text, AccountDeletionAuditLog.PURGE_STARTED)
             file_names = collect_account_file_names(user)
             # vault の clone と平文の Deploy Key は volume 上にあり、行が消えると
-            # 持ち主を辿れなくなる。同期・クイックメモと直列化した上で、削除前に
-            # ここで落としておく（cascade 時の vault.signals と二重だが、
-            # どちらが先でも消え残らないようにする）。
-            with user_lock(user):
-                purge_vault_workspace(user)
-                user.delete()
+            # 持ち主を辿れなくなる。削除前にここで退避しておく（cascade 時の
+            # vault.signals と二重だが、どちらが先でも消え残らないようにする）。
+            purge_vault_workspace(user)
+            user.delete()
             record_audit(user_id_text, AccountDeletionAuditLog.PURGE_SUCCEEDED)
             transaction.on_commit(
                 lambda: _post_commit_file_cleanup(user_id_text, file_names)

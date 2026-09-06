@@ -13,49 +13,38 @@ transaction がロールバックしたときに「行は生きているのに c
 """
 
 import logging
-import shutil
-from pathlib import Path
 
 from django.db import transaction
 from django.db.models.signals import pre_delete
 from django.dispatch import receiver
 
 from .models import VaultConfig
+from .services import VaultError, purge_staged, stage_workspace_for_removal
 
 logger = logging.getLogger('vault')
 
 
-def remove_data_dir(data_dir: Path, *, user_id) -> bool:
-    """作業領域を消す。失敗しても例外にせず、消し残しをログに残す。
-
-    cascade 削除の後始末で例外を投げると、既に commit された削除を巻き戻せず
-    整合が取れなくなる。**アカウント物理削除の経路は
-    :func:`accounts.account_deletion.purge_vault_workspace` が削除前に例外で
-    止める**ので、消し残しが黙って見逃されることはない。
-
-    :return: 消えていれば ``True``。
-    """
-    if not data_dir.exists():
-        return True
-    try:
-        shutil.rmtree(data_dir)
-    except OSError:
-        logger.error(
-            'failed to remove vault data directory (user=%s path=%s)',
-            user_id,
-            data_dir,
-            exc_info=True,
-        )
-        return False
-    return True
-
-
 @receiver(pre_delete, sender=VaultConfig, dispatch_uid='vault_config_purge_data_dir')
 def purge_vault_data_dir(sender, instance: VaultConfig, **kwargs):
-    """設定の削除が **commit されたら** clone と鍵を消す。
+    """設定の削除に合わせて作業領域を ``.trash`` へ退避し、commit 後に消す。
 
-    ``on_commit`` に載せるので、ロールバックされた削除ではファイルを消さない。
+    退避（``os.rename``）は即座に効くので、この時点で active 側からは見えなく
+    なる。実削除を ``on_commit`` に載せるのは、ロールバックされた削除で
+    ファイルを失わないため（``.trash`` に残るので手で戻せる）。
+
+    ここでの失敗は例外にしない。cascade 削除の後始末で例外を投げると、ユーザー
+    削除そのものが巻き添えで失敗する。**アカウント物理削除の経路は
+    :func:`accounts.account_deletion.purge_vault_workspace` が削除前に例外で
+    止める**ので、消し残しが黙って見逃されることはない。
     """
-    data_dir = instance.data_dir
     user_id = instance.user_id
-    transaction.on_commit(lambda: remove_data_dir(data_dir, user_id=user_id))
+    try:
+        staged = stage_workspace_for_removal(user_id)
+    except (VaultError, OSError):
+        logger.error(
+            'failed to stage the vault workspace for removal (user=%s)', user_id, exc_info=True
+        )
+        return
+
+    if staged is not None:
+        transaction.on_commit(lambda: purge_staged([staged]))

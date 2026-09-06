@@ -39,8 +39,16 @@ api = NinjaAPI(
 
 @api.exception_handler(Throttled)
 def throttled_handler(request, exc):
-    """429 の本文を ``{"detail": "too many requests"}`` にそろえる。"""
-    return api.create_response(request, {'detail': THROTTLED_DETAIL}, status=429)
+    """429 の本文を ``{"detail": "too many requests"}`` にそろえ、待ち時間を返す。
+
+    ``Retry-After``（秒）を付けるのは、クライアントが闇雲に再試行しなくて
+    済むようにするため。1 秒未満でも 1 に切り上げる。
+    """
+    response = api.create_response(request, {'detail': THROTTLED_DETAIL}, status=429)
+    wait = getattr(exc, 'wait', None)
+    if wait:
+        response['Retry-After'] = str(max(1, int(wait)))
+    return response
 
 
 def health_check(request):

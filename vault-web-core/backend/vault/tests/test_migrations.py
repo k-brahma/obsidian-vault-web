@@ -1,4 +1,4 @@
-"""``0002_multitenant`` を実際に流して、既存の索引が失われないことを確認する。
+"""vault の migration を実際に流して、データの引き継ぎを確認する。
 
 本番には embedding 済みのチャンクが入っており、作り直しには時間がかかる。
 「ユーザーが 1 人なら引き継ぐ」という分岐は :mod:`vault.migration_helpers` の
@@ -15,9 +15,14 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 
 from vault.migration_helpers import AmbiguousVaultOwnerError
+from vault.validators import DEFAULT_GIT_AUTHOR_EMAIL
 
-LATEST = ('vault', '0002_multitenant')
+LATEST = ('vault', '0004_fix_legacy_git_author_email')
 LEGACY = ('vault', '0001_initial')
+BEFORE_AUTHOR_FIX = ('vault', '0003_git_author_email_default')
+
+#: 0004 が置き換える旧既定値。
+LEGACY_GIT_AUTHOR_EMAIL = 'vault-web@localhost'
 
 
 def _migrate(target):
@@ -31,9 +36,17 @@ def _migrate(target):
 
 @pytest.fixture
 def at_legacy_schema(django_db_setup, django_db_blocker):
-    """0001 まで巻き戻した状態を作り、テスト後に必ず 0002 まで戻す。"""
+    """0001 まで巻き戻した状態を作り、テスト後に必ず最新まで戻す。"""
     with django_db_blocker.unblock():
         yield _migrate(LEGACY)
+        _migrate(LATEST)
+
+
+@pytest.fixture
+def before_author_fix(django_db_setup, django_db_blocker):
+    """0003（author の既定値を直す前）まで戻し、テスト後に最新まで戻す。"""
+    with django_db_blocker.unblock():
+        yield _migrate(BEFORE_AUTHOR_FIX)
         _migrate(LATEST)
 
 
@@ -114,3 +127,43 @@ class TestMultitenantMigration:
             _cleanup_vault_tables()
             _migrate(LATEST)
             django_user_model.objects.filter(id__in=[first.id, second.id]).delete()
+
+
+@pytest.mark.django_db(transaction=True)
+class TestLegacyGitAuthorEmailMigration:
+    """``0004`` が旧既定値だけを置き換えることを確認する。
+
+    frontend は ``GET /config/`` の値をそのまま ``PUT`` するので、
+    ``vault-web@localhost`` が残っていると設定を触っていないのに保存が 400 に
+    なる（ドメインにドットが無く形式チェックを通らない）。
+    """
+
+    def test_replaces_only_the_legacy_default(self, before_author_fix, django_user_model):
+        """旧既定値の行だけを更新し、利用者が入れた値には触らないことを確認する。"""
+        config_model = before_author_fix.get_model('vault', 'VaultConfig')
+        legacy_user = django_user_model.objects.create_user(
+            email='legacy-author@example.com', password='x'
+        )
+        custom_user = django_user_model.objects.create_user(
+            email='custom-author@example.com', password='x'
+        )
+        legacy = config_model.objects.create(
+            user_id=legacy_user.id, git_author_email=LEGACY_GIT_AUTHOR_EMAIL
+        )
+        custom = config_model.objects.create(
+            user_id=custom_user.id, git_author_email='me@example.org'
+        )
+
+        apps = _migrate(LATEST)
+
+        config_model = apps.get_model('vault', 'VaultConfig')
+        try:
+            assert config_model.objects.get(pk=legacy.pk).git_author_email == (
+                DEFAULT_GIT_AUTHOR_EMAIL
+            )
+            assert config_model.objects.get(pk=custom.pk).git_author_email == 'me@example.org'
+        finally:
+            config_model.objects.filter(pk__in=[legacy.pk, custom.pk]).delete()
+            django_user_model.objects.filter(
+                id__in=[legacy_user.id, custom_user.id]
+            ).delete()

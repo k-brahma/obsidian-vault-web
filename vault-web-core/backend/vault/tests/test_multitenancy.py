@@ -6,28 +6,40 @@
 """
 
 import json
+import os
+import stat
 import threading
+from datetime import timedelta
+from io import StringIO
+from pathlib import Path
 
 import pytest
 from django.conf import settings
 from django.core.cache import cache
+from django.core.management import call_command
 from django.db import transaction
 from django.test import Client
+from django.utils import timezone
 
 from accounts.account_deletion import purge_vault_workspace
 from vault import api as vault_api
-from vault.indexer import full_reindex
+from vault.indexer import full_reindex, sync_and_index
 from vault.migration_helpers import AmbiguousVaultOwnerError, assign_legacy_rows
 from vault.models import ChatThread, Note, NoteChunk, SyncState, VaultConfig
 from vault.services import (
     VaultBusyError,
+    VaultError,
     VaultService,
     generate_deploy_key,
     get_vault_service,
     reset_data,
+    staged_paths_for_user,
+    sweep_trash,
+    trash_root,
     user_lock,
 )
 from vault.tests.conftest import make_bare_repo, make_vault_config
+from vault.throttling import SettingsRateThrottle
 from vault.validators import (
     DEFAULT_GIT_AUTHOR_EMAIL,
     DEFAULT_GIT_AUTHOR_NAME,
@@ -953,10 +965,14 @@ class TestVaultWorkspaceDeletionIsCommitBound:
     「行は生きているのに clone と鍵だけ消えた」状態になる。
     """
 
-    def test_rollback_keeps_the_workspace(self, service, vault_config):
-        """atomic 内で削除して巻き戻したら作業領域が残ることを確認する。"""
-        data_dir = vault_config.data_dir
-        assert data_dir.exists()
+    def test_rollback_leaves_the_content_recoverable_in_trash(self, service, vault_config):
+        """巻き戻した削除では実体を失わないことを確認する。
+
+        退避（``os.rename``）は ``pre_delete`` の時点で効くので作業ツリーは
+        active 側から消えるが、**実体は ``.trash`` に残るので手で戻せる**。
+        ここで ``rmtree`` していると、ロールバックしたのにノートだけ失われる。
+        """
+        assert vault_config.data_dir.exists()
 
         class _Rollback(Exception):
             pass
@@ -967,10 +983,12 @@ class TestVaultWorkspaceDeletionIsCommitBound:
                 raise _Rollback
 
         assert VaultConfig.objects.filter(user=vault_config.user).exists()
-        assert data_dir.exists()
+        staged = staged_paths_for_user(vault_config.user_id)
+        assert len(staged) == 1
+        assert (staged[0] / 'repo' / '.git').exists()
 
     def test_commit_removes_the_workspace(self, service, vault_config):
-        """commit された削除では作業領域が消えることを確認する。"""
+        """commit された削除では作業領域も退避物も消えることを確認する。"""
         data_dir = vault_config.data_dir
 
         with transaction.atomic():
@@ -978,6 +996,149 @@ class TestVaultWorkspaceDeletionIsCommitBound:
 
         assert not VaultConfig.objects.filter(user=vault_config.user).exists()
         assert not data_dir.exists()
+        assert staged_paths_for_user(vault_config.user_id) == []
+
+
+class TestVaultTrashSweep:
+    """``.trash`` に取り残された退避物の回収を検証する。
+
+    退避物には**平文の Deploy Key と vault 全文**が入っている。実削除が
+    失敗したままログだけで終わらせない、という担保。
+    """
+
+    def _stage(self, vault_env, name: str, *, age: timedelta = timedelta()) -> Path:
+        """``.trash`` に退避物を 1 つ作る（``age`` だけ古い mtime にする）。"""
+        entry = trash_root() / name
+        entry.mkdir(parents=True)
+        (entry / 'id_key').write_text('PRIVATE\n', encoding='utf-8')
+        if age:
+            old = (timezone.now() - age).timestamp()
+            os.utime(entry, (old, old))
+        return entry
+
+    def test_removes_entries_older_than_the_retention(self, vault_env):
+        """猶予を過ぎたものだけを消すことを確認する。"""
+        stale = self._stage(vault_env, 'someone-repo-old-1111', age=timedelta(hours=48))
+        fresh = self._stage(vault_env, 'someone-repo-new-2222', age=timedelta(hours=1))
+
+        removed = sweep_trash()
+
+        assert removed == 1
+        assert not stale.exists()
+        assert fresh.exists()
+
+    def test_removes_the_callers_own_entries_regardless_of_age(self, vault_env, user):
+        """自分の退避物は新しくても消すことを確認する。"""
+        mine = self._stage(vault_env, f'{user.id}-repo-new-3333')
+        theirs = self._stage(vault_env, 'other-repo-new-4444')
+
+        removed = sweep_trash(user_id=user.id)
+
+        assert removed == 1
+        assert not mine.exists()
+        assert theirs.exists()
+
+    def test_is_a_no_op_without_a_trash_directory(self, vault_env):
+        """``.trash`` が無ければ何もしないことを確認する。"""
+        assert sweep_trash() == 0
+
+    def test_sync_sweeps_the_callers_leftovers(self, service, user, vault_env):
+        """同期のたびに自分の残骸が回収されることを確認する。
+
+        定期ジョブを組まなくても、使っている限り片付く経路。
+        """
+        leftover = self._stage(vault_env, f'{user.id}-repo-old-5555')
+
+        sync_and_index(service, embed=False)
+
+        assert not leftover.exists()
+
+    def test_management_command_reports_the_count(self, vault_env):
+        """``vault_trash_sweep`` が件数だけを出すことを確認する。"""
+        self._stage(vault_env, 'someone-repo-old-6666', age=timedelta(hours=48))
+        out = StringIO()
+
+        call_command('vault_trash_sweep', stdout=out)
+
+        assert 'removed=1' in out.getvalue()
+
+    def test_management_command_honours_the_max_age(self, vault_env):
+        """``--max-age-hours`` で猶予を変えられることを確認する。"""
+        recent = self._stage(vault_env, 'someone-repo-2h-7777', age=timedelta(hours=2))
+        out = StringIO()
+
+        call_command('vault_trash_sweep', '--max-age-hours', '1', stdout=out)
+
+        assert 'removed=1' in out.getvalue()
+        assert not recent.exists()
+
+
+class TestVaultConfigDeleteFailureIsVisible:
+    """作業領域を消せなかったときに、設定だけ消えないことを確認する。"""
+
+    def test_returns_502_and_keeps_the_config(
+        self, client, auth_headers, service, vault_config, user, monkeypatch
+    ):
+        """退避に失敗したら 502 を返し、設定行を残すことを確認する。
+
+        設定だけ消すと ``<VAULT_DATA_DIR>/<user.id>/`` の平文 Deploy Key が
+        持ち主不明のまま残る。
+        """
+        monkeypatch.setattr(
+            vault_api, 'reset_data', lambda config: (_ for _ in ()).throw(VaultError('nope'))
+        )
+
+        response = client.delete('/api/vault/config/', **auth_headers)
+
+        assert response.status_code == 502
+        assert response.json()['detail'] == 'failed to remove vault workspace'
+        assert VaultConfig.objects.filter(user=user).exists()
+        assert vault_config.data_dir.exists()
+
+    def test_put_returns_502_when_the_reset_fails(
+        self, client, auth_headers, service, vault_config, user, monkeypatch
+    ):
+        """repo 変更時の reset に失敗したら 502 で設定を変えないことを確認する。"""
+        monkeypatch.setattr(
+            vault_api, 'reset_data', lambda config: (_ for _ in ()).throw(VaultError('nope'))
+        )
+        original_repo_url = vault_config.repo_url
+
+        response = client.put(
+            '/api/vault/config/',
+            data=json.dumps(
+                {'repo_url': 'git@github.com:example/other.git', 'branch': 'main'}
+            ),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code == 502
+        vault_config.refresh_from_db()
+        assert vault_config.repo_url == original_repo_url
+
+
+class TestVaultLockFilePermissions:
+    def test_lock_dir_and_file_are_private(self, vault_config):
+        """``.locks`` が 0700、ロックファイルが 0600 であることを確認する。"""
+        with user_lock(vault_config.user):
+            lock_path = vault_config.lock_path
+            assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+            assert stat.S_IMODE(lock_path.parent.stat().st_mode) == 0o700
+
+    def test_tightens_an_existing_loose_lock_file(self, vault_config):
+        """古い実行が緩いモードで作ったロックファイルを締め直すことを確認する。"""
+        lock_path = vault_config.lock_path
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.touch()
+        lock_path.chmod(0o644)
+        lock_path.parent.chmod(0o755)
+
+        with user_lock(vault_config.user):
+            pass
+
+        assert stat.S_IMODE(lock_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(lock_path.parent.stat().st_mode) == 0o700
 
 
 class TestVaultWorkspaceCleanupOnUserDeletion:
@@ -1017,17 +1178,37 @@ class TestVaultWorkspaceCleanupOnUserDeletion:
 
         assert not data_dir.exists()
 
-    def test_deletion_is_deferred_until_commit(
+    def test_content_is_staged_before_commit_not_destroyed(
         self, service, vault_config, django_capture_on_commit_callbacks
     ):
-        """commit されるまではファイルを消さないことを確認する。"""
+        """commit 前は ``.trash`` へ退避されているだけであることを確認する。
+
+        ``os.rename`` は即座に効くので active 側からは消えるが、実体は残る。
+        ここで ``rmtree`` してしまうと、後続の DB 失敗でロールバックしたときに
+        作業ツリーだけが戻らない。
+        """
         data_dir = self._with_key(vault_config)
 
         with django_capture_on_commit_callbacks(execute=False):
             vault_config.delete()
-            assert data_dir.exists()
+            assert not data_dir.exists()
+            staged = staged_paths_for_user(vault_config.user_id)
+            assert len(staged) == 1
+            assert (staged[0] / 'ssh' / 'id_key').is_file()
 
-        assert data_dir.exists()
+        # commit していないので退避物はまだ残っている
+        assert staged_paths_for_user(vault_config.user_id)
+
+    def test_staged_content_is_purged_after_commit(
+        self, service, vault_config, django_capture_on_commit_callbacks
+    ):
+        """commit 後は ``.trash`` からも消えることを確認する。"""
+        self._with_key(vault_config)
+
+        with django_capture_on_commit_callbacks(execute=True):
+            vault_config.delete()
+
+        assert staged_paths_for_user(vault_config.user_id) == []
 
     def test_lock_file_survives_the_deletion(
         self, service, vault_config, django_capture_on_commit_callbacks
@@ -1450,6 +1631,130 @@ class TestVaultConfigThrottle:
 
         assert response.status_code == 429
         assert response.json() == {'detail': 'too many requests'}
+
+    def test_429_carries_a_retry_after_header(
+        self, client, auth_headers, vault_env, db, settings
+    ):
+        """待ち時間を ``Retry-After``（秒）で返すことを確認する。"""
+        settings.THROTTLE_VAULT_CONFIG_RATE = '1/m'
+        client.post('/api/vault/config/deploy-key/', **auth_headers)
+
+        response = client.post('/api/vault/config/deploy-key/', **auth_headers)
+
+        assert response.status_code == 429
+        assert int(response['Retry-After']) >= 1
+
+    def test_sync_capture_and_chat_have_their_own_limits(
+        self, client, auth_headers, service, settings, user, monkeypatch
+    ):
+        """同期・クイックメモ・チャットのそれぞれで 429 になることを確認する。"""
+        settings.THROTTLE_VAULT_SYNC_RATE = '1/m'
+        settings.THROTTLE_VAULT_CAPTURE_RATE = '1/m'
+        settings.THROTTLE_VAULT_CHAT_RATE = '1/m'
+        monkeypatch.setattr(
+            vault_api, 'stream_concierge_reply', lambda system, messages: iter(['回答'])
+        )
+        thread = ChatThread.objects.create(user=user, title='t')
+        capture = {'title': 'メモ', 'body': '本文'}
+        message = {'message': 'alpha'}
+        chat_path = f'/api/vault/chat/threads/{thread.id}/messages/'
+
+        assert client.post('/api/vault/sync/', **auth_headers).status_code == 200
+        assert client.post('/api/vault/sync/', **auth_headers).status_code == 429
+
+        for expected in (201, 429):
+            response = client.post(
+                '/api/vault/capture/',
+                data=json.dumps(capture),
+                content_type='application/json',
+                **auth_headers,
+            )
+            assert response.status_code == expected
+
+        for expected in (200, 429):
+            response = client.post(
+                chat_path,
+                data=json.dumps(message),
+                content_type='application/json',
+                **auth_headers,
+            )
+            assert response.status_code == expected
+
+    def test_other_users_are_unaffected_on_every_endpoint(
+        self, client, auth_headers, other_auth_headers, service, other_service, settings
+    ):
+        """あるユーザーが上限に達しても、別ユーザーは同期できることを確認する。"""
+        settings.THROTTLE_VAULT_SYNC_RATE = '1/m'
+        client.post('/api/vault/sync/', **auth_headers)
+
+        assert client.post('/api/vault/sync/', **auth_headers).status_code == 429
+        assert client.post('/api/vault/sync/', **other_auth_headers).status_code == 200
+
+
+class _FakeThrottleRequest:
+    """throttle 判定だけを取り出して呼ぶための最小の request。"""
+
+    def __init__(self, auth):
+        self.auth = auth
+        self.META = {'REMOTE_ADDR': '127.0.0.1'}
+
+
+class TestSettingsRateThrottleConcurrency:
+    """共有インスタンスでもユーザーを取り違えないことを確認する。
+
+    ninja の ``SimpleRateThrottle`` は判定のたびに ``self.key`` /
+    ``self.history`` を書き換える。デコレート時の 1 インスタンスを使い回すと、
+    gthread のように 1 プロセスで並行処理したときに別ユーザーのカウンタを
+    踏みうる。
+    """
+
+    @pytest.fixture(autouse=True)
+    def _clear_throttle_cache(self):
+        cache.clear()
+        yield
+        cache.clear()
+
+    def test_counts_stay_per_user_under_concurrency(self, settings):
+        """2 ユーザーが同時に叩いても互いのカウントに影響しないことを確認する。"""
+        settings.THROTTLE_VAULT_CONFIG_RATE = '1/m'
+        throttle = SettingsRateThrottle('THROTTLE_VAULT_CONFIG_RATE', 'concurrency-probe')
+        first_pass = {}
+        barrier = threading.Barrier(2)
+
+        def _call(name):
+            barrier.wait(timeout=10)
+            first_pass[name] = throttle.allow_request(_FakeThrottleRequest(name))
+
+        threads = [threading.Thread(target=_call, args=(name,)) for name in ('a', 'b')]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=10)
+
+        # 1 回目はどちらも通る（相手のカウントを食っていない）
+        assert first_pass == {'a': True, 'b': True}
+        # 2 回目はそれぞれ自分の上限に当たる
+        assert throttle.allow_request(_FakeThrottleRequest('a')) is False
+        assert throttle.allow_request(_FakeThrottleRequest('b')) is False
+
+    def test_disabled_rate_lets_everything_through(self, settings):
+        """レートが空なら判定そのものを行わないことを確認する。"""
+        settings.THROTTLE_VAULT_CONFIG_RATE = ''
+        throttle = SettingsRateThrottle('THROTTLE_VAULT_CONFIG_RATE', 'disabled-probe')
+
+        assert all(
+            throttle.allow_request(_FakeThrottleRequest('a')) for _ in range(5)
+        )
+        assert throttle.wait() is None
+
+    def test_wait_reports_the_pending_delay(self, settings):
+        """429 のあと ``wait()`` が待ち時間を返すことを確認する。"""
+        settings.THROTTLE_VAULT_CONFIG_RATE = '1/m'
+        throttle = SettingsRateThrottle('THROTTLE_VAULT_CONFIG_RATE', 'wait-probe')
+        throttle.allow_request(_FakeThrottleRequest('a'))
+
+        assert throttle.allow_request(_FakeThrottleRequest('a')) is False
+        assert throttle.wait() > 0
 
 
 class TestNoteChunkIsolation:

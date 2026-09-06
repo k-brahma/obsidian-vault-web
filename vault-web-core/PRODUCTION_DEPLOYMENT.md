@@ -60,6 +60,7 @@ Google OAuth は第1段階では未設定でよい（email/password + MFA でロ
 - `repo_url` は `VAULT_ALLOWED_GIT_HOSTS`（既定 `github.com,gitlab.com,bitbucket.org,codeberg.org`）のホストへの SSH のみ受け付ける。自前の git ホストを使う場合はここに足す
 - 利用者を削除すると `VaultConfig` の `pre_delete` が commit 後に `<VAULT_DATA_DIR>/<user.id>/`（clone と Deploy Key の秘密鍵）も消す。volume に平文の鍵を残さないための仕組みなので、消えていることを削除後に確認する。定期 purge（`delete_due_accounts`）は作業領域を消せなかった場合や同期の実行中はそのユーザーを `purge_failed` として残し、次回に再試行する
 - 排他ロックは `<VAULT_DATA_DIR>/.locks/<user.id>.lock`。作業領域を手で消すときも、このディレクトリは残すこと
+- 設定削除・アカウント削除では、作業領域をいったん `<VAULT_DATA_DIR>/.trash/<user.id>-*` へ移してから commit 後に消す。**DB がロールバックされた場合は `.trash` に残る**ので、未 push のローカル commit があれば `.trash` から元の場所へ戻して復旧できる。取り残しは同期のたび（自分の分）と `python manage.py vault_trash_sweep`（既定 24 時間より古い分）で回収されるが、`.trash` には平文の Deploy Key が入るので **cron に `vault_trash_sweep` を入れておくこと**
 - `VAULT_ALLOW_LOCAL_REPOS` は**本番で有効にしない**（有効にすると git 経由でサーバ内のリポジトリを読めてしまう。既定は無効）
 - **backend / frontend を再ビルド・再起動したら nginx-proxy も再起動する**（upstream の IP キャッシュ）
 - vault の clone は volume `vault_repo`（`/vault-data`）にある。`docker compose down -v` は絶対に使わない

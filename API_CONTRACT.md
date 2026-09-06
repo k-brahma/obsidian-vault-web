@@ -271,7 +271,7 @@ data: {"done": true, "message_id": 34}
 
 vault の接続情報は `.env` ではなく DB の `VaultConfig`（ユーザーに 1:1）に持つ。サーバ側の `.env` に残るのは `VAULT_DATA_DIR`（clone・鍵・ロックを置く親ディレクトリ）と AI のキーだけ。
 
-- clone 先: `<VAULT_DATA_DIR>/<user.id>/repo`、鍵: `<VAULT_DATA_DIR>/<user.id>/ssh/`、ロック: `<VAULT_DATA_DIR>/<user.id>/vault.lock`。ユーザーをまたいで共有しない。
+- clone 先: `<VAULT_DATA_DIR>/<user.id>/repo`、鍵: `<VAULT_DATA_DIR>/<user.id>/ssh/`、ロック: `<VAULT_DATA_DIR>/.locks/<user.id>.lock`。ユーザーをまたいで共有しない（ロックだけ作業領域の外に置くのは、設定削除で保持中のロックごと消えて排他が破れるのを防ぐため）。
 - Deploy Key の秘密鍵は DB に **暗号化**（`FIELD_ENCRYPTION_KEY`、MFA secret と同じ方式）して保存し、API からは**絶対に返さない**。返すのは公開鍵と fingerprint だけ。
 - `repo_url` は SSH 形式のみ受け付ける: `git@host:owner/repo.git` または `ssh://git@host/owner/repo.git`。`-` 始まり・空白・`ext::`・`file://`・ローカルパス・`https://` は 400。さらに **SSH ユーザーは `git` のみ、ホストはサーバ設定 `VAULT_ALLOWED_GIT_HOSTS`（既定 `github.com` / `gitlab.com` / `bitbucket.org` / `codeberg.org`）に完全一致するもののみ、IP アドレス表記とポート指定は不可**（内部ネットワークへの到達確認に使われないようにするため）。`branch` は `git check-ref-format --branch` に通る名前のみ（`-` 始まり不可）。
 - `repo_url` か `branch` を変更したら、そのユーザーの clone・`Note`・`NoteChunk`・`SyncState` を破棄する（索引は旧リポジトリのものなので）。チャット履歴は残す。レスポンスに `"reset": true` を含める。
@@ -320,7 +320,8 @@ vault の接続情報は `.env` ではなく DB の `VaultConfig`（ユーザー
 - レスポンスは `GET` と同じ形に `"reset": true|false` を足したもの。
 - 400: 検証エラー（`detail` に理由）。保存済みの `repo_url` が現在の許可ホストから外れている場合も 400（`detail` は `repo_url is no longer allowed: …`）。
 - 409: そのユーザーの同期 / クイックメモが実行中（設定変更は clone を消しうるので排他する）。`DELETE /config/`・`POST /config/deploy-key/`・`POST /config/test/` も同様。
-- 429: レート制限（`{"detail": "too many requests"}`）。`POST /config/deploy-key/`・`POST /config/test/`・`POST /sync/`・`POST /chat/threads/{id}/messages/` に掛かる（本番のみ既定で有効）。
+- 429: レート制限（`{"detail": "too many requests"}`、`Retry-After` に待ち秒数）。`POST /config/deploy-key/`・`POST /config/test/`・`POST /sync/`・`POST /capture/`・`POST /chat/threads/{id}/messages/` に掛かる（本番のみ既定で有効。カウンタは用途ごと・利用者ごとに独立）。
+- 502: 作業領域（clone・鍵）を消せず設定を変更できなかった（`{"detail": "failed to remove vault workspace"}`）。設定は変更前のまま残る。`DELETE /config/` も同様。
 
 ### `POST /api/vault/config/deploy-key/`
 

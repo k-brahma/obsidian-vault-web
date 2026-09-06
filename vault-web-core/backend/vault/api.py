@@ -55,6 +55,7 @@ from .schemas import (
 from .search import hybrid_search
 from .services import (
     VaultBusyError,
+    VaultError,
     VaultGitError,
     VaultNotConfiguredError,
     VaultPathError,
@@ -99,11 +100,15 @@ NOT_CONFIGURED_DETAIL = 'vault not configured'
 #: ロック競合時の定型メッセージ（sync / capture / 設定変更で共通）。
 BUSY_DETAIL = 'sync already running'
 
+#: 作業領域を退避できず設定を消せなかったときの定型メッセージ。
+WORKSPACE_REMOVAL_FAILED_DETAIL = 'failed to remove vault workspace'
+
 # レート制限。いずれもユーザー単位で数え、設定が空文字なら無効（PROD 以外の既定）。
 # scope を分けているのは、既定の AuthRateThrottle が用途に関わらず同じカウンタを
 # 共有してしまうため。
 vault_config_throttle = [SettingsRateThrottle('THROTTLE_VAULT_CONFIG_RATE', 'vault_config')]
 vault_sync_throttle = [SettingsRateThrottle('THROTTLE_VAULT_SYNC_RATE', 'vault_sync')]
+vault_capture_throttle = [SettingsRateThrottle('THROTTLE_VAULT_CAPTURE_RATE', 'vault_capture')]
 vault_chat_throttle = [SettingsRateThrottle('THROTTLE_VAULT_CHAT_RATE', 'vault_chat')]
 
 
@@ -316,6 +321,7 @@ def search_notes(request, q: str, limit: int = DEFAULT_SEARCH_LIMIT):
 @router.post(
     '/capture/',
     response={201: CaptureResultSchema, 400: ErrorSchema, 409: ErrorSchema, 502: ErrorSchema},
+    throttle=vault_capture_throttle,
 )
 def capture_note(request, payload: CaptureInSchema):
     """Inbox に新規ノートを作り、commit・push する。"""
@@ -509,7 +515,13 @@ def get_config(request):
 
 
 @router.put(
-    '/config/', response={200: VaultConfigSaveResultSchema, 400: ErrorSchema, 409: ErrorSchema}
+    '/config/',
+    response={
+        200: VaultConfigSaveResultSchema,
+        400: ErrorSchema,
+        409: ErrorSchema,
+        502: ErrorSchema,
+    },
 )
 def put_config(request, payload: VaultConfigInSchema):
     """設定を作成 / 更新する。
@@ -531,6 +543,10 @@ def put_config(request, payload: VaultConfigInSchema):
         raise HttpError(400, str(exc)) from None
 
     try:
+        # ロックは atomic の外側。commit と on_commit の実削除までロックを
+        # 保持する必要がある。**ATOMIC_REQUESTS は使っていない前提**で、
+        # 有効化するとこの atomic が入れ子になり、実削除がロック解放後の
+        # 外側の commit まで遅れて排他が破れる。
         with user_lock(request.auth), transaction.atomic():
             config = _locked_config(request.auth)
             blob_url = _drop_echoed_blob_url(blob_url, repo_url, config)
@@ -572,6 +588,11 @@ def put_config(request, payload: VaultConfigInSchema):
             body = {**serialize_config(config), 'reset': needs_reset}
     except VaultBusyError:
         raise HttpError(409, BUSY_DETAIL) from None
+    except VaultError as exc:
+        # 旧 clone を退避できなかった。設定を変えずに戻す（索引と作業ツリーが
+        # ちぐはぐな状態にしない）。
+        logger.error('failed to remove the vault workspace on reset: %s', exc)
+        raise HttpError(502, WORKSPACE_REMOVAL_FAILED_DETAIL) from None
 
     return Status(200, body)
 
@@ -602,13 +623,21 @@ def _locked_config(user) -> VaultConfig | None:
     return VaultConfig.objects.select_for_update().filter(user=user).first()
 
 
-@router.delete('/config/', response={204: None, 409: ErrorSchema})
+@router.delete('/config/', response={204: None, 409: ErrorSchema, 502: ErrorSchema})
 def delete_config(request):
     """設定・鍵・clone・索引を削除する（チャット履歴は残す）。
 
     ``PUT`` と同じくユーザーのロックの内側で行う。ロック中は 409。
+
+    作業領域を退避できなかったときは **502 を返して設定行を残す**
+    （トランザクションごとロールバックする）。設定だけ消してしまうと、
+    ``<VAULT_DATA_DIR>/<user.id>/`` の平文 Deploy Key が持ち主不明のまま残る。
     """
     try:
+        # ロックは atomic の外側。commit と on_commit の実削除までロックを
+        # 保持する必要がある。**ATOMIC_REQUESTS は使っていない前提**で、
+        # 有効化するとこの atomic が入れ子になり、実削除がロック解放後の
+        # 外側の commit まで遅れて排他が破れる。
         with user_lock(request.auth), transaction.atomic():
             config = _locked_config(request.auth)
             if config is not None:
@@ -616,6 +645,9 @@ def delete_config(request):
                 config.delete()
     except VaultBusyError:
         raise HttpError(409, BUSY_DETAIL) from None
+    except VaultError as exc:
+        logger.error('failed to remove the vault workspace on delete: %s', exc)
+        raise HttpError(502, WORKSPACE_REMOVAL_FAILED_DETAIL) from None
 
     return Status(204, None)
 
@@ -635,6 +667,10 @@ def create_deploy_key(request):
     ユーザーのロックの内側で行う。ロック中は 409。
     """
     try:
+        # ロックは atomic の外側。commit と on_commit の実削除までロックを
+        # 保持する必要がある。**ATOMIC_REQUESTS は使っていない前提**で、
+        # 有効化するとこの atomic が入れ子になり、実削除がロック解放後の
+        # 外側の commit まで遅れて排他が破れる。
         with user_lock(request.auth), transaction.atomic():
             config = _locked_config(request.auth)
             if config is None:

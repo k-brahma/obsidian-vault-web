@@ -1,7 +1,9 @@
 """accounts.account_deletion サービスと、delete_due_accounts コマンド /
 purge_due_accounts Celery タスクの両実行経路を検証する。"""
 
+import threading
 from datetime import timedelta
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -32,7 +34,7 @@ from accounts.account_deletion import (
 from accounts.models import AccountDeletionAuditLog, AccountDeletionRequest
 from accounts.tasks import purge_due_accounts
 from vault.models import VaultConfig
-from vault.services import user_lock
+from vault.services import VaultBusyError, staged_paths_for_user, user_lock, user_lock_by_id
 
 User = get_user_model()
 
@@ -415,7 +417,9 @@ class TestAccountDeletionVaultWorkspace:
         """作業領域を消せなければ purge を失敗にし、ユーザーを残すことを確認する。"""
         user, config, now = scheduled_user_with_workspace
 
-        with patch.object(account_deletion.shutil, 'rmtree', side_effect=OSError('busy')):
+        with patch.object(
+            account_deletion, 'stage_workspace_for_removal', side_effect=OSError('busy')
+        ):
             summary = perform_due_account_deletions(now=now)
 
         assert summary['failed'] == 1
@@ -425,15 +429,69 @@ class TestAccountDeletionVaultWorkspace:
             user_id_text=str(user.id), event_type=AccountDeletionAuditLog.PURGE_FAILED
         ).exists()
 
-    def test_fails_when_the_directory_survives_removal(self, scheduled_user_with_workspace):
-        """rmtree が例外を出さずに消し残した場合も失敗にすることを確認する。"""
-        user, _config, now = scheduled_user_with_workspace
+    def test_also_clears_leftovers_from_the_trash(
+        self, scheduled_user_with_workspace, settings, django_capture_on_commit_callbacks
+    ):
+        """過去の削除で ``.trash`` に残った分も一緒に消すことを確認する。
 
-        with patch.object(account_deletion.shutil, 'rmtree', return_value=None):
+        持ち主のいない平文 Deploy Key を残さないため、purge は作業領域だけで
+        なく退避物も回収する。
+        """
+        user, _config, now = scheduled_user_with_workspace
+        leftover = Path(settings.VAULT_DATA_DIR) / '.trash' / f'{user.id}-repo-old-deadbeef'
+        leftover.mkdir(parents=True)
+        (leftover / 'id_key').write_text('PRIVATE\n', encoding='utf-8')
+
+        with django_capture_on_commit_callbacks(execute=True):
             summary = perform_due_account_deletions(now=now)
 
-        assert summary['failed'] == 1
-        assert User.objects.filter(id=user.id).exists()
+        assert summary['purged'] == 1
+        assert not leftover.exists()
+        assert staged_paths_for_user(user.id) == []
+
+    def test_removes_the_lock_file_after_commit(
+        self, scheduled_user_with_workspace, settings, django_capture_on_commit_callbacks
+    ):
+        """purge の後始末でロックファイルも消すことを確認する。"""
+        user, _config, now = scheduled_user_with_workspace
+        lock_path = Path(settings.VAULT_DATA_DIR) / '.locks' / f'{user.id}.lock'
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.touch()
+
+        with django_capture_on_commit_callbacks(execute=True):
+            perform_due_account_deletions(now=now)
+
+        assert not lock_path.exists()
+
+    def test_works_without_a_vault_config_row(
+        self, db, settings, tmp_path, django_capture_on_commit_callbacks
+    ):
+        """設定行が無くてもディレクトリが残っていれば消すことを確認する。
+
+        設定を消してからアカウントを消した場合 ``VaultConfig`` は既に無い。
+        場所は user id だけで決まるので、行に依存せず回収できる。
+        """
+        settings.VAULT_DATA_DIR = str(tmp_path / 'vault-data')
+        now = timezone.now()
+        user = _make_scheduled_user('no-config@example.com', now - timedelta(minutes=1))
+        data_dir = Path(settings.VAULT_DATA_DIR) / str(user.id)
+        (data_dir / 'ssh').mkdir(parents=True)
+        (data_dir / 'ssh' / 'id_key').write_text('PRIVATE\n', encoding='utf-8')
+        assert not VaultConfig.objects.filter(user=user).exists()
+
+        with django_capture_on_commit_callbacks(execute=True):
+            summary = perform_due_account_deletions(now=now)
+
+        assert summary['purged'] == 1
+        assert not data_dir.exists()
+        assert staged_paths_for_user(user.id) == []
+
+    def test_is_a_no_op_without_a_workspace_directory(self, db, settings, tmp_path):
+        """作業領域が無ければ何もしないことを確認する。"""
+        settings.VAULT_DATA_DIR = str(tmp_path / 'vault-data')
+        user = _make_scheduled_user('empty-workspace@example.com', timezone.now())
+
+        assert account_deletion.purge_vault_workspace(user) is False
 
     def test_defers_the_purge_while_the_vault_is_busy(self, scheduled_user_with_workspace):
         """同期 / クイックメモの実行中は purge せず次回に回すことを確認する。"""
@@ -488,3 +546,48 @@ class TestDeleteDueAccountsCommandHandle:
             call_command('delete_due_accounts')
 
         assert not User.objects.filter(id=user.id).exists()
+
+
+@pytest.mark.django_db(transaction=True)
+class TestAccountPurgeLockOrdering:
+    """purge が commit と後始末までロックを握り続けることを確認する。
+
+    ロックを ``transaction.atomic()`` の**内側**で取ると、解放後〜commit〜
+    ``on_commit`` の実削除の間に別リクエストが同じロックを取れてしまう。
+    ``transaction=True`` で実際に commit させ、後始末が走っている最中に別
+    スレッドから取りに行って確かめる。
+    """
+
+    def test_lock_is_held_while_the_workspace_is_purged(self, settings, tmp_path, monkeypatch):
+        """commit 後の実削除の最中もロックが握られていることを確認する。"""
+        settings.VAULT_DATA_DIR = str(tmp_path / 'vault-data')
+        now = timezone.now()
+        user = _make_scheduled_user('lock-order@example.com', now - timedelta(minutes=1))
+        VaultConfig.objects.create(user=user, repo_url='git@github.com:o/r.git')
+        (Path(settings.VAULT_DATA_DIR) / str(user.id) / 'ssh').mkdir(parents=True)
+        user_id = user.id
+        observed = {}
+        real_purge_staged = account_deletion.purge_staged
+
+        def _probe(paths):
+            def _try_acquire():
+                try:
+                    with user_lock_by_id(user_id):
+                        observed['acquired'] = True
+                except VaultBusyError:
+                    observed['acquired'] = False
+
+            thread = threading.Thread(target=_try_acquire)
+            thread.start()
+            thread.join(timeout=10)
+            real_purge_staged(paths)
+
+        monkeypatch.setattr(account_deletion, 'purge_staged', _probe)
+
+        try:
+            summary = perform_due_account_deletions(now=now)
+
+            assert summary['purged'] == 1
+            assert observed == {'acquired': False}
+        finally:
+            User.objects.filter(id=user_id).delete()

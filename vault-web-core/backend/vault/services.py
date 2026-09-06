@@ -24,17 +24,21 @@ import re
 import shutil
 import stat
 import subprocess
+import tempfile
 import urllib.parse
-from datetime import datetime
+import uuid
+from datetime import datetime, timedelta
 from datetime import timezone as dt_timezone
 from pathlib import Path
 
 import frontmatter
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from django.conf import settings
+from django.db import transaction
 from django.utils import timezone
 
-from .models import Note, SyncState, VaultConfig
+from .models import LOCK_DIR_NAME, Note, SyncState, VaultConfig
 from .validators import (
     GIT_COMMAND,
     VaultConfigError,
@@ -69,6 +73,14 @@ MAX_FILENAME_ATTEMPTS = 100
 #: symlink を辿らずに open するフラグ。POSIX 以外では 0（無効）になる。
 #: 実行環境は Linux コンテナなので実質つねに有効。
 O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
+
+#: 破壊的な削除の退避先（``VAULT_DATA_DIR`` 直下）。作業領域と同じ
+#: ファイルシステムに置くことで ``os.rename`` を atomic に使える。
+TRASH_DIR_NAME = '.trash'
+
+#: ``.trash`` に取り残されたものを回収するまでの猶予。平文の Deploy Key を
+#: 含むので長く置かない。
+TRASH_RETENTION = timedelta(hours=24)
 
 #: ``test_connection`` が返す定型メッセージ。git の生出力は載せない
 #: （鍵・トークン・リモートのパスが混ざりうるため）。
@@ -214,9 +226,10 @@ def _write_private_key(key_path: Path, content: str) -> None:
         except OSError:
             pass
 
-    tmp_path = key_path.with_name(f'.{key_path.name}.tmp')
-    tmp_path.unlink(missing_ok=True)
-    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    # 固定名の一時ファイルは、並行する 2 本が同じ名前を掴んで潰し合う。
+    # mkstemp なら名前の生成と排他生成が一体で、0600 で作られる。
+    fd, tmp_name = tempfile.mkstemp(dir=key_path.parent, prefix=f'.{key_path.name}.')
+    tmp_path = Path(tmp_name)
     try:
         os.fchmod(fd, 0o600)
         with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as fh:
@@ -229,20 +242,169 @@ def _write_private_key(key_path: Path, content: str) -> None:
     os.replace(tmp_path, key_path)
 
 
+def trash_root() -> Path:
+    """退避先（``<VAULT_DATA_DIR>/.trash``）。作業領域と同じファイルシステム。"""
+    return Path(settings.VAULT_DATA_DIR) / TRASH_DIR_NAME
+
+
+def _assert_within_data_root(path: Path) -> None:
+    """``VAULT_DATA_DIR`` の内側を指しているかを確かめる。
+
+    削除・移動の対象を決めるのはこちら側だが、``VAULT_DATA_DIR`` が symlink に
+    差し替えられていると外へ飛び出しうる。実体パスで封じ込めを確認する。
+    """
+    root = Path(settings.VAULT_DATA_DIR).resolve()
+    resolved = path.resolve()
+    if resolved == root or root not in resolved.parents:
+        raise VaultError(f'refusing to touch a path outside the vault data root: {path}')
+
+
+def stage_for_removal(path: Path, *, user_id) -> Path | None:
+    """``path`` を ``.trash`` へ ``os.rename`` で退避する。
+
+    削除を **2 段階**に分ける理由は、DB のトランザクションとファイル操作を
+    そろえるため。commit 前に ``rmtree`` してしまうと、後続の DB 失敗で
+    ロールバックしたときに作業ツリーだけが戻らない（未 push のローカル commit
+    があれば失われる）。``os.rename`` は同一ファイルシステム内で atomic なので、
+    「active 側からは即座に消え、実体は残る」状態を作れる。
+
+    :return: 退避先のパス。対象が無ければ ``None``。
+    :raises VaultError: 退避に失敗した場合（呼び出し側は commit しないこと）。
+    """
+    if not path.exists() and not path.is_symlink():
+        return None
+
+    _assert_within_data_root(path)
+    trash = trash_root()
+    trash.mkdir(parents=True, exist_ok=True)
+    stamp = timezone.now().strftime('%Y%m%d%H%M%S')
+    target = trash / f'{user_id}-{path.name}-{stamp}-{uuid.uuid4().hex[:8]}'
+    try:
+        os.rename(path, target)
+    except OSError as exc:
+        raise VaultError(f'failed to move {path.name} out of the way') from exc
+    return target
+
+
+def _remove_path(path: Path) -> bool:
+    """ファイルでもディレクトリでも消す。成否を返す（例外にしない）。"""
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError:
+        logger.error('failed to remove a staged vault path: %s', path, exc_info=True)
+        return False
+    return True
+
+
+def purge_staged(paths) -> None:
+    """``.trash`` に退避したものを実際に消す（``on_commit`` から呼ぶ）。
+
+    ここでの失敗は commit 済みの DB を巻き戻せないので例外にしない。消し残しは
+    ``.trash`` に残り、:func:`sweep_trash` が後から回収する。
+    """
+    for path in paths:
+        if path is not None:
+            _remove_path(path)
+
+
+def staged_paths_for_user(user_id) -> list[Path]:
+    """``.trash`` にあるそのユーザー由来の退避物を列挙する。"""
+    trash = trash_root()
+    if not trash.is_dir():
+        return []
+    prefix = f'{user_id}-'
+    return sorted(entry for entry in trash.iterdir() if entry.name.startswith(prefix))
+
+
+def sweep_trash(*, user_id=None, max_age: timedelta = TRASH_RETENTION, now=None) -> int:
+    """``.trash`` に取り残された退避物を掃除する。
+
+    ``purge_staged`` の失敗（プロセス強制終了、一時的な I/O エラー）で
+    ``.trash`` に残ったものは、**平文の Deploy Key と vault 全文を含む**。
+    ログに書いて終わりにせず、定期的に回収する。
+
+    消すのは次のいずれか:
+
+    - ``user_id`` を指定したとき、その利用者由来のもの（自分の残骸は即座に）
+    - 最終更新から ``max_age`` を過ぎたもの（持ち主を問わず）
+
+    :return: 消せた件数。
+    """
+    trash = trash_root()
+    if not trash.is_dir():
+        return 0
+
+    cutoff = (now or timezone.now()) - max_age
+    prefix = f'{user_id}-' if user_id is not None else None
+    removed = 0
+
+    for entry in sorted(trash.iterdir()):
+        try:
+            mine = prefix is not None and entry.name.startswith(prefix)
+            if not mine:
+                modified = datetime.fromtimestamp(entry.lstat().st_mtime, tz=dt_timezone.utc)
+                if modified > cutoff:
+                    continue
+        except OSError:
+            logger.error('failed to inspect a staged vault path: %s', entry, exc_info=True)
+            continue
+
+        if _remove_path(entry):
+            removed += 1
+
+    if removed:
+        logger.info('swept %s stale entries from the vault trash', removed)
+    return removed
+
+
+def remove_user_lock_file(user_id) -> None:
+    """利用者のロックファイルを消す（アカウント物理削除の後始末）。
+
+    保持者は fd を握っているので、消しても実行中の排他は壊れない
+    （``flock`` は inode に紐づく）。
+    """
+    lock_path = Path(settings.VAULT_DATA_DIR) / LOCK_DIR_NAME / f'{user_id}.lock'
+    try:
+        lock_path.unlink(missing_ok=True)
+    except OSError:
+        logger.error('failed to remove the vault lock file: %s', lock_path, exc_info=True)
+
+
+def stage_workspace_for_removal(user_id) -> Path | None:
+    """利用者の作業領域全体（``<VAULT_DATA_DIR>/<user.id>``）を退避する。
+
+    ``VaultConfig`` の有無に依存せず ``user_id`` だけで場所が決まる。行が先に
+    消えていても平文の Deploy Key を残さないための入口。
+    """
+    return stage_for_removal(Path(settings.VAULT_DATA_DIR) / str(user_id), user_id=user_id)
+
+
 def reset_data(config: VaultConfig) -> dict:
     """clone・鍵ファイル・そのユーザーの索引を捨てる。
 
     ``repo_url`` / ``branch`` を変えたときは索引が旧リポジトリのものになるため
     必ず呼ぶ。**チャット履歴は消さない**（vault と独立した資産のため）。
 
+    ディレクトリは :func:`stage_for_removal` で ``.trash`` へ退避し、実削除は
+    commit 後に回す。退避に失敗したら :class:`VaultError` を投げるので、
+    呼び出し側はトランザクションをロールバックして設定行を残すこと
+    （消せていないのに「消えた」ことにしない）。
+
     **ロックファイルは消さない。** これは呼び出し側が握っている排他そのもので、
     消すと sync / capture との直列化が崩れて作業ツリーを実行中に消しかねない。
     呼び出し側は必ず :func:`user_lock` の内側でこの関数を使うこと。
 
     :return: ``{'notes': int, 'sync_states': int}``（削除件数）。
+    :raises VaultError: clone / ssh ディレクトリを退避できなかった場合。
     """
-    for directory in (config.clone_dir, config.ssh_dir):
-        shutil.rmtree(directory, ignore_errors=True)
+    staged = [
+        stage_for_removal(directory, user_id=config.user_id)
+        for directory in (config.clone_dir, config.ssh_dir)
+    ]
+    transaction.on_commit(lambda: purge_staged(staged))
 
     _, per_model = Note.objects.filter(user=config.user).delete()
     sync_deleted, _ = SyncState.objects.filter(user=config.user).delete()
@@ -945,8 +1107,13 @@ class _VaultLock:
         self._handle = None
 
     def __enter__(self):
-        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        self._handle = open(self.lock_path, 'w')
+        # ロックの置き場とファイルは他ユーザーから見えなくてよい。作成済みでも
+        # モードを締め直す（古い実行が緩いモードで作っている可能性がある）。
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        os.chmod(self.lock_path.parent, 0o700)
+        fd = os.open(self.lock_path, os.O_WRONLY | os.O_CREAT | O_NOFOLLOW, 0o600)
+        os.fchmod(fd, 0o600)
+        self._handle = os.fdopen(fd, 'w')
         try:
             fcntl.flock(self._handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
@@ -971,16 +1138,30 @@ def _truncate_to_bytes(value: str, limit: int) -> str:
     return encoded[:limit].decode('utf-8', errors='ignore')
 
 
+def user_lock_by_id(user_id):
+    """ユーザー ID だけから排他ロックを取る。
+
+    ロックのパスは ``<VAULT_DATA_DIR>/.locks/<user.id>.lock`` で ID だけから
+    決まるので、``VaultConfig`` の行も ``CustomUser`` インスタンスも要らない。
+    アカウント物理削除のように「行が消える前後」でロックを保ちたい経路のための
+    入口。
+
+    :raises VaultBusyError: 別の sync / capture / 設定変更が実行中の場合。
+    """
+    return _VaultLock(
+        Path(settings.VAULT_DATA_DIR) / LOCK_DIR_NAME / f'{user_id}.lock'
+    )
+
+
 def user_lock(user):
     """ユーザー単位の排他ロック（``VaultConfig`` がまだ無くても取れる）。
 
     sync / capture と、``VaultConfig`` を書き換える操作（設定更新・削除・鍵の
-    再生成）を同じロックで直列化するための入口。ロックのパスはユーザー ID だけ
-    から決まるので、保存前のインスタンスからでも組み立てられる。
+    再生成）を同じロックで直列化するための入口。
 
     :raises VaultBusyError: 別の sync / capture / 設定変更が実行中の場合。
     """
-    return _VaultLock(VaultConfig(user=user).lock_path)
+    return user_lock_by_id(user.id)
 
 
 def _jsonable(value):
