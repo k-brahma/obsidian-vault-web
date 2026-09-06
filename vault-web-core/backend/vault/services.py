@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import urllib.parse
 from datetime import datetime
@@ -33,7 +34,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from django.utils import timezone
 
 from .models import Note, SyncState, VaultConfig
-from .validators import GIT_COMMAND, VaultConfigError
+from .validators import GIT_COMMAND, VaultConfigError, render_blob_url, validate_relative_dir
 
 logger = logging.getLogger('vault')
 
@@ -43,11 +44,24 @@ GIT_TIMEOUT = 120
 #: 接続確認（``ls-remote``）のタイムアウト（秒）。画面から同期的に呼ぶので短い。
 LS_REMOTE_TIMEOUT = 30
 
+#: ssh の接続タイムアウト（秒）。到達するホストとしないホストの応答時間差を
+#: 縮め、``/config/test/`` が到達性オラクルになりにくくする（allowlist と併用）。
+SSH_CONNECT_TIMEOUT = 5
+
+#: capture のタイトル上限（文字数）とファイル名のバイト長上限。
+#: 後者は多くのファイルシステムの 255 バイト制限に対する余裕を見た値。
+MAX_CAPTURE_TITLE_CHARS = 100
+MAX_FILENAME_BYTES = 200
+
 #: Windows / GitHub 双方で安全に扱えないファイル名文字。``-`` に置換する。
 FILENAME_FORBIDDEN_RE = re.compile(r'[/\\:*?"<>|]')
 
 #: 同名ファイルがあったときに付ける連番の上限。
 MAX_FILENAME_ATTEMPTS = 100
+
+#: symlink を辿らずに open するフラグ。POSIX 以外では 0（無効）になる。
+#: 実行環境は Linux コンテナなので実質つねに有効。
+O_NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 
 #: ``test_connection`` が返す定型メッセージ。git の生出力は載せない
 #: （鍵・トークン・リモートのパスが混ざりうるため）。
@@ -160,18 +174,51 @@ def ssh_fingerprint(public_raw: str) -> str:
     return 'SHA256:' + base64.b64encode(digest).decode('ascii').rstrip('=')
 
 
+def _write_private_key(key_path: Path, content: str) -> None:
+    """Deploy Key の秘密鍵を 0600 で書き出す。
+
+    ``write_text`` してから ``chmod`` すると、umask 次第で一瞬 group / other から
+    読める窓ができる。``os.open`` にモードを渡して**最初から 0600 で作る**。
+    既存が symlink や非通常ファイルなら（別の場所へ書かせる細工なので）消してから
+    作り直し、``O_NOFOLLOW`` で競合時も辿らないようにする。
+    """
+    try:
+        info = key_path.lstat()
+    except FileNotFoundError:
+        info = None
+
+    if info is not None and not stat.S_ISREG(info.st_mode):
+        key_path.unlink()
+        info = None
+
+    if info is not None:
+        try:
+            if key_path.read_text(encoding='utf-8') == content:
+                os.chmod(key_path, 0o600)
+                return
+        except OSError:
+            pass
+
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as fh:
+        fh.write(content)
+    os.chmod(key_path, 0o600)
+
+
 def reset_data(config: VaultConfig) -> dict:
     """clone・鍵ファイル・そのユーザーの索引を捨てる。
 
     ``repo_url`` / ``branch`` を変えたときは索引が旧リポジトリのものになるため
     必ず呼ぶ。**チャット履歴は消さない**（vault と独立した資産のため）。
 
+    **ロックファイルは消さない。** これは呼び出し側が握っている排他そのもので、
+    消すと sync / capture との直列化が崩れて作業ツリーを実行中に消しかねない。
+    呼び出し側は必ず :func:`user_lock` の内側でこの関数を使うこと。
+
     :return: ``{'notes': int, 'sync_states': int}``（削除件数）。
     """
     for directory in (config.clone_dir, config.ssh_dir):
         shutil.rmtree(directory, ignore_errors=True)
-    if config.lock_path.exists():
-        config.lock_path.unlink(missing_ok=True)
 
     _, per_model = Note.objects.filter(user=config.user).delete()
     sync_deleted, _ = SyncState.objects.filter(user=config.user).delete()
@@ -225,17 +272,18 @@ class VaultService:
             return None
 
         ssh_dir = self.config.ssh_dir
-        ssh_dir.mkdir(parents=True, exist_ok=True)
+        ssh_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        # mkdir の mode は umask で削られるので、作成済みの場合も含めて締め直す
+        os.chmod(ssh_dir, 0o700)
         key_path = ssh_dir / 'id_key'
         content = private if private.endswith('\n') else private + '\n'
-        if not key_path.is_file() or key_path.read_text(encoding='utf-8') != content:
-            key_path.write_text(content, encoding='utf-8', newline='\n')
-        os.chmod(key_path, 0o600)
+        _write_private_key(key_path, content)
         known_hosts = ssh_dir / 'known_hosts'
 
         self._ssh_command = (
             f'ssh -i {key_path} -o IdentitiesOnly=yes '
-            f'-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={known_hosts}'
+            f'-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={known_hosts} '
+            f'-o ConnectTimeout={SSH_CONNECT_TIMEOUT}'
         )
         return self._ssh_command
 
@@ -559,10 +607,11 @@ class VaultService:
 
         テンプレートが無い（GitHub 以外・未設定）ときは空文字を返す。
         """
-        template = self.config.effective_github_blob_url
-        if not template:
-            return ''
-        return template.format(branch=self.branch, path=urllib.parse.quote(path))
+        return render_blob_url(
+            self.config.effective_github_blob_url,
+            branch=self.branch,
+            path=urllib.parse.quote(path),
+        )
 
     def read_note(self, path: str) -> dict:
         """ノートを読み、frontmatter と本文に分けて返す。
@@ -719,14 +768,61 @@ class VaultService:
     def build_inbox_filename(self, title: str, now: datetime) -> tuple[str, str]:
         """Inbox のファイル名（衝突回避前）と使用するタイトルを決める。
 
+        タイトルは :data:`MAX_CAPTURE_TITLE_CHARS` 文字までに制限し、組み立てた
+        basename も :data:`MAX_FILENAME_BYTES` バイトまでに切り詰める。日本語は
+        1 文字 3 バイトになるため、文字数だけ見ていると
+        ``ENAMETOOLONG``（``OSError``）でファイル作成に失敗する。
+
         :return: ``(basename_without_extension, effective_title)``
+        :raises VaultPathError: タイトルが長すぎる場合。
         """
-        clean = FILENAME_FORBIDDEN_RE.sub('-', (title or '').strip()).strip()
+        raw = (title or '').strip()
+        if len(raw) > MAX_CAPTURE_TITLE_CHARS:
+            raise VaultPathError('title too long')
+
+        clean = FILENAME_FORBIDDEN_RE.sub('-', raw).strip()
         clean = clean.replace('\n', ' ').replace('\r', ' ').strip()
         if not clean:
             effective = now.strftime('%Y-%m-%d-%H%M-memo')
             return effective, effective
-        return f'{now.strftime("%Y-%m-%d")}-{clean}', clean
+
+        base = f'{now.strftime("%Y-%m-%d")}-{clean}'
+        return _truncate_to_bytes(base, MAX_FILENAME_BYTES), clean
+
+    def _ensure_inbox_dir(self) -> Path:
+        """Inbox ディレクトリを用意し、clone の外へ出ていないことを確かめる。
+
+        リポジトリの中身は利用者が GitHub 側から自由に変えられるので、
+        ``00_Inbox`` が **他テナントの作業領域を指す symlink** に置き換えられて
+        いる可能性がある。``mkdir(parents=True)`` はそれを黙って辿ってしまうため、
+        構成要素を 1 段ずつ ``lstat`` して symlink と非ディレクトリを拒否し、
+        最後に実体パスが clone 配下に収まることを確認する。
+
+        :return: Inbox の絶対パス（実体解決済みの clone を起点に組み立てたもの）。
+        :raises VaultPathError: symlink・非ディレクトリ・clone の外に出る場合。
+        """
+        try:
+            root = self.clone_dir.resolve(strict=True)
+        except OSError as exc:
+            raise VaultPathError('vault clone is not available') from exc
+
+        current = root
+        for part in validate_relative_dir(self.inbox_dir, 'inbox_dir').split('/'):
+            current = current / part
+            try:
+                info = current.lstat()
+            except FileNotFoundError:
+                os.mkdir(current, 0o755)
+                info = current.lstat()
+            if stat.S_ISLNK(info.st_mode):
+                raise VaultPathError('inbox directory must not contain a symlink')
+            if not stat.S_ISDIR(info.st_mode):
+                raise VaultPathError('inbox path is not a directory')
+
+        resolved = current.resolve()
+        if resolved != root and root not in resolved.parents:
+            raise VaultPathError('inbox directory escapes the vault root')
+        return current
 
     def create_inbox_note(self, title: str, body: str) -> dict:
         """Inbox に新規ノートを作り、commit して push する。
@@ -736,24 +832,12 @@ class VaultService:
         送出する。次回の sync / capture の ``pull --rebase`` → ``push`` で再送
         されるため、ここで巻き戻さない。
 
+        :raises VaultPathError: タイトルが長すぎる / Inbox が安全でない場合。
         :raises VaultPushError: commit まで成功して push が失敗した場合。
         """
         now = timezone.localtime()
         base, effective_title = self.build_inbox_filename(title, now)
-
-        inbox = self.clone_dir / self.inbox_dir
-        inbox.mkdir(parents=True, exist_ok=True)
-
-        rel_path = None
-        for attempt in range(1, MAX_FILENAME_ATTEMPTS + 1):
-            suffix = '' if attempt == 1 else f'-{attempt}'
-            candidate = f'{self.inbox_dir}/{base}{suffix}.md'
-            full = self.clone_dir / candidate
-            if not full.exists():
-                rel_path = candidate
-                break
-        if rel_path is None:
-            raise VaultError('too many notes with the same name')
+        inbox = self._ensure_inbox_dir()
 
         content = (
             '---\n'
@@ -765,10 +849,30 @@ class VaultService:
             '\n'
             f'{body or ""}\n'
         )
-        full = self.clone_dir / rel_path
-        # 排他生成。競合時に既存ファイルを潰さないよう 'x' モードで開く。
-        with open(full, 'x', encoding='utf-8', newline='\n') as fh:
-            fh.write(content)
+
+        rel_path = None
+        for attempt in range(1, MAX_FILENAME_ATTEMPTS + 1):
+            suffix = '' if attempt == 1 else f'-{attempt}'
+            filename = f'{base}{suffix}.md'
+            target = inbox / filename
+            # O_EXCL で「存在しないときだけ作る」を核とし、O_NOFOLLOW で
+            # ぶら下がり symlink を辿らせない。既存ファイルは決して潰さない。
+            try:
+                fd = os.open(
+                    target, os.O_CREAT | os.O_EXCL | os.O_WRONLY | O_NOFOLLOW, 0o644
+                )
+            except FileExistsError:
+                continue
+            except OSError as exc:
+                raise VaultPathError('the note file could not be created') from exc
+
+            with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as fh:
+                fh.write(content)
+            rel_path = f'{self.inbox_dir}/{filename}'
+            break
+
+        if rel_path is None:
+            raise VaultError('too many notes with the same name')
 
         self._run_git(['add', '--', rel_path])
         self._run_git(
@@ -819,6 +923,26 @@ class _VaultLock:
             self._handle.close()
             self._handle = None
         return False
+
+
+def _truncate_to_bytes(value: str, limit: int) -> str:
+    """UTF-8 のバイト長が ``limit`` を超えないよう、文字境界で切り詰める。"""
+    encoded = value.encode('utf-8')
+    if len(encoded) <= limit:
+        return value
+    return encoded[:limit].decode('utf-8', errors='ignore')
+
+
+def user_lock(user):
+    """ユーザー単位の排他ロック（``VaultConfig`` がまだ無くても取れる）。
+
+    sync / capture と、``VaultConfig`` を書き換える操作（設定更新・削除・鍵の
+    再生成）を同じロックで直列化するための入口。ロックのパスはユーザー ID だけ
+    から決まるので、保存前のインスタンスからでも組み立てられる。
+
+    :raises VaultBusyError: 別の sync / capture / 設定変更が実行中の場合。
+    """
+    return _VaultLock(VaultConfig(user=user).lock_path)
 
 
 def _jsonable(value):

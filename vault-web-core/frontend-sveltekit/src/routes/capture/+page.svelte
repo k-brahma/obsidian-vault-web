@@ -74,6 +74,7 @@
       <input
         id="capture-title"
         bind:value={title}
+        maxlength="100"
         placeholder="例: 次回確認したいこと"
         disabled={saving}
       />

@@ -329,6 +329,33 @@ class TestVaultApiCaptureNote:
 
         assert response.status_code == 502
 
+    def test_rejects_an_over_long_title(self, client, auth_headers, service):
+        """上限を超えるタイトルはサーバエラーにせず 4xx で弾くことを確認する。
+
+        スキーマの ``max_length``（422）とサービス層の ``title too long``（400）で
+        二重に止めている。
+        """
+        response = client.post(
+            '/api/vault/capture/',
+            data=json.dumps({'title': 'あ' * 300, 'body': '本文'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code in (400, 422)
+
+    def test_accepts_a_long_but_allowed_title(self, client, auth_headers, service):
+        """上限内の長い日本語タイトルは作成できることを確認する。"""
+        response = client.post(
+            '/api/vault/capture/',
+            data=json.dumps({'title': 'あ' * 100, 'body': '本文'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code == 201
+        assert (service.clone_dir / response.json()['path']).is_file()
+
     def test_returns_409_while_locked(self, client, auth_headers, service):
         """ロック中の capture は 409 になることを確認する。"""
         with service.lock():
@@ -343,7 +370,7 @@ class TestVaultApiCaptureNote:
 
 
 class TestVaultApiListThreads:
-    def test_returns_only_own_threads_newest_first(self, client, auth_headers, user, db):
+    def test_returns_only_own_threads_newest_first(self, client, auth_headers, user, vault_config):
         """自分のスレッドだけを更新の新しい順で返すことを確認する。"""
         other = get_user_model().objects.create_user(email='other@example.com', password='x')
         ChatThread.objects.create(user=other, title='他人のスレッド')
@@ -355,7 +382,7 @@ class TestVaultApiListThreads:
         assert [t['id'] for t in data] == [new.id, old.id]
         assert '他人のスレッド' not in {t['title'] for t in data}
 
-    def test_includes_message_count(self, client, auth_headers, user, db):
+    def test_includes_message_count(self, client, auth_headers, user, vault_config):
         """message_count に発言数が入ることを確認する。"""
         thread = ChatThread.objects.create(user=user, title='t')
         ChatMessage.objects.create(thread=thread, role='user', content='a')
@@ -367,7 +394,7 @@ class TestVaultApiListThreads:
 
 
 class TestVaultApiCreateThread:
-    def test_creates_thread_with_201(self, client, auth_headers, user, db):
+    def test_creates_thread_with_201(self, client, auth_headers, user, vault_config):
         """スレッドを作って 201 を返すことを確認する。"""
         response = client.post(
             '/api/vault/chat/threads/',
@@ -384,7 +411,7 @@ class TestVaultApiCreateThread:
 
 
 class TestVaultApiGetThread:
-    def test_returns_messages_in_order(self, client, auth_headers, user, db):
+    def test_returns_messages_in_order(self, client, auth_headers, user, vault_config):
         """発言を作成順で返すことを確認する。"""
         thread = ChatThread.objects.create(user=user, title='t')
         ChatMessage.objects.create(thread=thread, role='user', content='質問')
@@ -400,7 +427,7 @@ class TestVaultApiGetThread:
         assert [m['role'] for m in data['messages']] == ['user', 'assistant']
         assert data['messages'][1]['sources'][0]['path'] == 'a.md'
 
-    def test_returns_404_for_another_users_thread(self, client, auth_headers, db):
+    def test_returns_404_for_another_users_thread(self, client, auth_headers, vault_config):
         """他人のスレッドは 404 になることを確認する。"""
         other = get_user_model().objects.create_user(email='other2@example.com', password='x')
         thread = ChatThread.objects.create(user=other, title='他人')
@@ -411,7 +438,7 @@ class TestVaultApiGetThread:
 
 
 class TestVaultApiDeleteThread:
-    def test_deletes_and_returns_204(self, client, auth_headers, user, db):
+    def test_deletes_and_returns_204(self, client, auth_headers, user, vault_config):
         """自分のスレッドを削除して 204 を返すことを確認する。"""
         thread = ChatThread.objects.create(user=user, title='消す')
 
@@ -420,7 +447,7 @@ class TestVaultApiDeleteThread:
         assert response.status_code == 204
         assert not ChatThread.objects.filter(id=thread.id).exists()
 
-    def test_returns_404_for_another_users_thread(self, client, auth_headers, db):
+    def test_returns_404_for_another_users_thread(self, client, auth_headers, vault_config):
         """他人のスレッドは削除できず 404 になることを確認する。"""
         other = get_user_model().objects.create_user(email='other3@example.com', password='x')
         thread = ChatThread.objects.create(user=other, title='他人')

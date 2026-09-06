@@ -10,16 +10,21 @@ import json
 import pytest
 from django.test import Client
 
+from accounts.account_deletion import purge_vault_workspace
+from vault import api as vault_api
 from vault.indexer import full_reindex
-from vault.migration_helpers import assign_legacy_rows
+from vault.migration_helpers import AmbiguousVaultOwnerError, assign_legacy_rows
 from vault.models import ChatThread, Note, NoteChunk, SyncState, VaultConfig
-from vault.services import VaultService, generate_deploy_key
+from vault.services import VaultService, generate_deploy_key, reset_data
 from vault.tests.conftest import make_bare_repo, make_vault_config
 from vault.validators import (
     VaultConfigError,
     default_github_blob_url,
+    render_blob_url,
     validate_branch,
     validate_exclude_dirs,
+    validate_git_author_email,
+    validate_git_author_name,
     validate_github_blob_url,
     validate_inbox_dir,
     validate_repo_url,
@@ -200,6 +205,11 @@ class TestVaultApiWithoutConfiguration:
             ('get', '/api/vault/resolve/?name=x'),
             ('get', '/api/vault/search/?q=x'),
             ('post', '/api/vault/capture/'),
+            # チャットも §5 なので、設定が無ければ作成・閲覧・削除できない
+            ('get', '/api/vault/chat/threads/'),
+            ('post', '/api/vault/chat/threads/'),
+            ('get', '/api/vault/chat/threads/1/'),
+            ('delete', '/api/vault/chat/threads/1/'),
         ],
     )
     def test_returns_409_when_not_configured(
@@ -210,6 +220,8 @@ class TestVaultApiWithoutConfiguration:
             response = client.post(
                 path, data='{}', content_type='application/json', **auth_headers
             )
+        elif method == 'delete':
+            response = client.delete(path, **auth_headers)
         else:
             response = client.get(path, **auth_headers)
 
@@ -463,11 +475,12 @@ class TestValidateRepoUrl:
             'git@github.com:owner/repo.git',
             'git@github.com:owner/repo',
             'ssh://git@github.com/owner/repo.git',
-            'ssh://git@example.com:2222/owner/repo.git',
+            'ssh://git@gitlab.com/owner/repo.git',
+            'git@bitbucket.org:owner/repo.git',
         ],
     )
-    def test_accepts_ssh_forms(self, url):
-        """SSH の 2 形式を受け付けることを確認する。"""
+    def test_accepts_allowed_hosts_over_ssh(self, url):
+        """許可ホストへの SSH 2 形式を受け付けることを確認する。"""
         assert validate_repo_url(url) == url
 
     @pytest.mark.parametrize(
@@ -492,6 +505,47 @@ class TestValidateRepoUrl:
         """危険な形式をすべて拒否することを確認する。"""
         with pytest.raises(VaultConfigError):
             validate_repo_url(url)
+
+    @pytest.mark.parametrize(
+        'url',
+        [
+            'ssh://root@127.0.0.1:22/a/b',
+            'ssh://git@10.0.0.5/a/b',
+            'git@evil.example:a/b',
+            'ssh://git@github.com:2222/a/b',
+            'git@[::1]:a/b',
+            'ssh://git@[fe80::1]/a/b',
+            'ssh://git@localhost/a/b',
+            'deploy@github.com:owner/repo.git',
+            'git@169.254.169.254:a/b',
+        ],
+    )
+    def test_rejects_ssrf_shaped_urls(self, url):
+        """内部ネットワークへの到達確認に使える形を拒否することを確認する。
+
+        SSH ユーザーが ``git`` 以外・ホストが allowlist 外・IP リテラル・
+        ポート指定は、``/config/test/`` や ``/sync/`` をポート探索の道具に
+        されうるためすべて 400 にする。
+        """
+        with pytest.raises(VaultConfigError):
+            validate_repo_url(url)
+
+    def test_allowlist_comes_from_settings(self, settings):
+        """許可ホストが settings 由来で差し替えられることを確認する。"""
+        settings.VAULT_ALLOWED_GIT_HOSTS = ['git.example.org']
+
+        assert validate_repo_url('git@git.example.org:o/r.git') == 'git@git.example.org:o/r.git'
+        with pytest.raises(VaultConfigError):
+            validate_repo_url('git@github.com:o/r.git')
+
+    def test_host_comparison_ignores_case(self, settings):
+        """ホスト名の大文字小文字を無視して照合することを確認する。"""
+        assert validate_repo_url('git@GitHub.com:o/r.git') == 'git@GitHub.com:o/r.git'
+
+    def test_rejected_message_does_not_leak_the_attempted_host(self):
+        """拒否理由に許可ホスト一覧は出すが、内部の推測材料は増やさないことを確認する。"""
+        with pytest.raises(VaultConfigError, match='not allowed'):
+            validate_repo_url('git@internal.corp:a/b')
 
     def test_strips_surrounding_whitespace(self):
         """前後の空白は落として受け付けることを確認する。"""
@@ -622,6 +676,9 @@ class _FakeQuerySet:
         # 移行対象は user が未設定の行だけ。fake では全行がそれに当たる。
         return self
 
+    def exists(self):
+        return bool(self.rows)
+
     def count(self):
         return len(self.rows)
 
@@ -687,25 +744,37 @@ class TestAssignLegacyRows:
         assert states[0].user is owner
         assert not any(note.deleted for note in notes)
 
-    def test_drops_rows_when_there_is_no_user(self):
-        """利用者がいなければ持ち主を決められないので捨てることを確認する。"""
+    def test_raises_when_there_is_no_user(self):
+        """利用者がいなければ索引を捨てず例外で止まることを確認する。
+
+        黙って削除すると embedding 済みの索引が失われるため、運用者に
+        判断させる。
+        """
         notes = [_FakeRow(1)]
 
-        result = assign_legacy_rows(_FakeModel([]), _FakeModel(notes), _FakeModel([]))
+        with pytest.raises(AmbiguousVaultOwnerError):
+            assign_legacy_rows(_FakeModel([]), _FakeModel(notes), _FakeModel([]))
 
-        assert result == {'user_id': None, 'notes': 1, 'sync_states': 0}
-        assert notes[0].deleted is True
+        assert notes[0].deleted is False
 
-    def test_drops_rows_when_there_are_several_users(self):
-        """利用者が複数なら誤って他人に割り当てず捨てることを確認する。"""
+    def test_raises_when_there_are_several_users(self):
+        """利用者が複数なら誤って他人に割り当てず例外で止まることを確認する。"""
         notes = [_FakeRow(1), _FakeRow(2)]
 
+        with pytest.raises(AmbiguousVaultOwnerError, match='vault_config_import'):
+            assign_legacy_rows(
+                _FakeModel([_FakeRow(1), _FakeRow(2)]), _FakeModel(notes), _FakeModel([])
+            )
+
+        assert not any(note.deleted for note in notes)
+
+    def test_is_a_no_op_without_orphan_rows(self):
+        """引き継ぐ行が無ければ、利用者が何人でも何もしないことを確認する。"""
         result = assign_legacy_rows(
-            _FakeModel([_FakeRow(1), _FakeRow(2)]), _FakeModel(notes), _FakeModel([])
+            _FakeModel([_FakeRow(1), _FakeRow(2)]), _FakeModel([]), _FakeModel([])
         )
 
-        assert result['user_id'] is None
-        assert all(note.deleted for note in notes)
+        assert result == {'user_id': None, 'notes': 0, 'sync_states': 0}
 
     def test_keeps_only_one_sync_state(self):
         """SyncState は OneToOne になるため 1 行だけ残すことを確認する。"""
@@ -715,6 +784,240 @@ class TestAssignLegacyRows:
 
         assert result['sync_states'] == 1
         assert states[1].deleted is True
+
+
+class TestVaultConfigApiLocking:
+    """設定変更が sync / capture と直列化されることを確認する。
+
+    ``reset_data`` は clone を消すので、同期の実行中に走ると作業ツリーが
+    実行中に消える。ロックの内側であることが安全性の根拠になる。
+    """
+
+    def _payload(self) -> str:
+        return json.dumps(
+            {
+                'repo_url': 'git@github.com:example/vault.git',
+                'branch': 'main',
+                'git_author_name': 'vault-web',
+                'git_author_email': 'vault-web@example.com',
+                'inbox_dir': '00_Inbox',
+                'index_exclude_dirs': ['scripts'],
+                'github_blob_url': '',
+            }
+        )
+
+    def test_put_returns_409_while_locked(self, client, auth_headers, service):
+        """ロック保持中の設定更新が 409 になることを確認する。"""
+        with service.lock():
+            response = client.put(
+                '/api/vault/config/',
+                data=self._payload(),
+                content_type='application/json',
+                **auth_headers,
+            )
+
+        assert response.status_code == 409
+
+    def test_delete_returns_409_while_locked(self, client, auth_headers, service):
+        """ロック保持中の設定削除が 409 になることを確認する。"""
+        with service.lock():
+            response = client.delete('/api/vault/config/', **auth_headers)
+
+        assert response.status_code == 409
+
+    def test_deploy_key_returns_409_while_locked(self, client, auth_headers, service):
+        """ロック保持中の鍵生成が 409 になることを確認する。"""
+        with service.lock():
+            response = client.post('/api/vault/config/deploy-key/', **auth_headers)
+
+        assert response.status_code == 409
+
+    def test_reset_data_keeps_the_lock_file(self, service, vault_config):
+        """reset_data がロックファイルを消さないことを確認する。
+
+        消してしまうと、保持中のロックと新しく作られるロックが別ファイルになり、
+        同期の最中に設定変更が滑り込める。
+        """
+        vault_config.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        vault_config.lock_path.touch()
+
+        reset_data(vault_config)
+
+        assert vault_config.lock_path.exists()
+        assert not vault_config.clone_dir.exists()
+
+    def test_config_change_is_serialised_with_sync(self, client, auth_headers, service):
+        """ロックを離した後なら設定更新が通ることを確認する（前提の裏取り）。"""
+        with service.lock():
+            pass
+
+        response = client.put(
+            '/api/vault/config/',
+            data=self._payload(),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code == 200
+
+
+class TestVaultWorkspaceCleanupOnUserDeletion:
+    """利用者を消したら平文の鍵と clone も消えることを確認する。
+
+    ``VaultConfig`` は cascade で消えるため、行が残っていないと
+    ``<VAULT_DATA_DIR>/<user.id>/`` が誰のものか後から辿れない。
+    """
+
+    def test_data_dir_is_removed_when_the_config_is_deleted(self, service, vault_config):
+        """VaultConfig の削除で作業領域ごと消えることを確認する。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        VaultService(vault_config)._prepare_ssh_command()
+        data_dir = vault_config.data_dir
+        assert (data_dir / 'ssh' / 'id_key').is_file()
+
+        vault_config.delete()
+
+        assert not data_dir.exists()
+
+    def test_data_dir_is_removed_when_the_user_is_deleted(self, service, vault_config, user):
+        """ユーザー削除でも（cascade 経由で）作業領域が消えることを確認する。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        VaultService(vault_config)._prepare_ssh_command()
+        data_dir = vault_config.data_dir
+
+        user.delete()
+
+        assert not data_dir.exists()
+
+    def test_purge_helper_removes_the_workspace(self, service, vault_config, user):
+        """アカウント物理削除の経路が作業領域を消すことを確認する。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        VaultService(vault_config)._prepare_ssh_command()
+        data_dir = vault_config.data_dir
+
+        assert purge_vault_workspace(user) is True
+        assert not data_dir.exists()
+
+    def test_purge_helper_is_a_no_op_without_config(self, user, vault_env):
+        """設定の無いユーザーでは何もしないことを確認する。"""
+        assert purge_vault_workspace(user) is False
+
+
+class TestBlobUrlTemplateSafety:
+    """テンプレートの置換子で 500 にならないことを確認する。"""
+
+    @pytest.mark.parametrize(
+        'template',
+        [
+            'https://example.com/{oops}/{path}',
+            'https://example.com/{}/{path}',
+            'https://example.com/{0}/{path}',
+            'https://example.com/{path}}',
+        ],
+    )
+    def test_rejects_unknown_placeholders(self, template):
+        """{branch} / {path} 以外の波括弧を拒否することを確認する。"""
+        with pytest.raises(VaultConfigError):
+            validate_github_blob_url(template)
+
+    def test_render_uses_plain_replacement(self):
+        """展開が str.format ではなく単純置換であることを確認する。"""
+        rendered = render_blob_url(
+            'https://x/{branch}/{path}?plain=1', branch='main', path='a%20b.md'
+        )
+
+        assert rendered == 'https://x/main/a%20b.md?plain=1'
+
+    def test_render_returns_empty_for_empty_template(self):
+        """テンプレートが空なら空文字を返すことを確認する。"""
+        assert render_blob_url('', branch='main', path='a.md') == ''
+
+    def test_stored_template_cannot_break_the_api(self, client, auth_headers, indexed_vault):
+        """壊れた置換子が DB に入っていても 500 にならないことを確認する。
+
+        検証をすり抜けた古い値が残っていても、単純置換なので例外にならない。
+        """
+        config = indexed_vault.config
+        config.github_blob_url = 'https://example.com/{oops}/{path}'
+        config.save(update_fields=['github_blob_url'])
+
+        assert client.get('/api/vault/status/', **auth_headers).status_code == 200
+        assert client.get('/api/vault/tree/', **auth_headers).status_code == 200
+        assert client.get('/api/vault/search/', {'q': 'alpha'}, **auth_headers).status_code == 200
+        note = client.get(
+            '/api/vault/notes/', {'path': '40_Knowledge/sample.md'}, **auth_headers
+        )
+        assert note.status_code == 200
+        assert '{oops}' in note.json()['github_url']
+
+
+class TestGitAuthorValidation:
+    @pytest.mark.parametrize('name', ['vault-web', '山田 太郎', "O'Brien"])
+    def test_accepts_ordinary_names(self, name):
+        """通常の表示名を受け付けることを確認する。"""
+        assert validate_git_author_name(name) == name
+
+    @pytest.mark.parametrize(
+        'name', ['a<b', 'a>b', 'line\nbreak', 'tab\there', '', 'x' * 101]
+    )
+    def test_rejects_ident_breaking_names(self, name):
+        """git の ident 行を壊す文字と長すぎる名前を拒否することを確認する。"""
+        with pytest.raises(VaultConfigError):
+            validate_git_author_name(name)
+
+    @pytest.mark.parametrize('email', ['a@example.com', 'vault-web@sub.example.co.jp'])
+    def test_accepts_ordinary_emails(self, email):
+        """通常のメールアドレスを受け付けることを確認する。"""
+        assert validate_git_author_email(email) == email
+
+    @pytest.mark.parametrize(
+        'email',
+        ['a@b', 'no-at-sign', 'a b@example.com', '<a@example.com>', 'a@exa\nmple.com', ''],
+    )
+    def test_rejects_malformed_emails(self, email):
+        """形式が壊れたメールアドレスを拒否することを確認する。"""
+        with pytest.raises(VaultConfigError):
+            validate_git_author_email(email)
+
+    def test_strips_surrounding_whitespace(self):
+        """前後の空白・改行は落として受け付けることを確認する（保存値には残さない）。"""
+        assert validate_git_author_email('  a@example.com\n') == 'a@example.com'
+        assert validate_git_author_name('  vault-web  ') == 'vault-web'
+
+    def test_api_rejects_unsafe_author_fields(self, client, auth_headers, vault_env, db):
+        """PUT /config/ が author の不正値を 400 にすることを確認する。"""
+        payload = {
+            'repo_url': 'git@github.com:example/vault.git',
+            'branch': 'main',
+            'git_author_name': 'bad\nname',
+            'git_author_email': 'vault-web@example.com',
+            'inbox_dir': '00_Inbox',
+            'index_exclude_dirs': None,
+            'github_blob_url': '',
+        }
+
+        response = client.put(
+            '/api/vault/config/',
+            data=json.dumps(payload),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code == 400
+
+
+class TestVaultConfigThrottle:
+    def test_no_throttle_when_the_rate_is_empty(self, client, auth_headers, vault_env, db):
+        """レート未設定（DEV / テスト既定）では制限が掛からないことを確認する。"""
+        assert not vault_api.vault_config_throttle
+
+        for _ in range(3):
+            assert client.post(
+                '/api/vault/config/deploy-key/', **auth_headers
+            ).status_code == 200
 
 
 class TestNoteChunkIsolation:

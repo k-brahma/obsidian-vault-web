@@ -245,7 +245,9 @@ vault-web/
 - 相対パスのみ。`..`、絶対パス、`\`、symlink を拒否
 - `.md` のみ読み書き。`.git/`、ドット始まりディレクトリ、`VaultConfig.index_exclude_dirs` は対象外
 - 書き込みは `VaultConfig.inbox_dir`（既定 `00_Inbox`）配下の**新規ファイルのみ**。既存ファイルの上書き・削除はしない
-- 設定値そのものも検証する（`vault/validators.py`）。`repo_url` は SSH 形式のみ、`branch` は `git check-ref-format --branch` に通る名前のみ、`inbox_dir` はパスの安全規則に従う相対パスのみ
+- 設定値そのものも検証する（`vault/validators.py`）。`repo_url` は `VAULT_ALLOWED_GIT_HOSTS` のホストへの SSH（ユーザーは `git`、IP・ポート指定不可）のみ、`branch` は `git check-ref-format --branch` に通る名前のみ、`inbox_dir` はパスの安全規則に従う相対パスのみ
+- Inbox への書き込みは、途中のディレクトリが symlink でないことを 1 段ずつ確認し、`O_CREAT|O_EXCL|O_NOFOLLOW` で作る（リポジトリ側に仕込まれた symlink で他テナントの領域へ書けないようにする）
+- 利用者を消すと `VaultConfig` の `pre_delete`（`vault/signals.py`）で `<VAULT_DATA_DIR>/<user.id>/` ごと消える。volume に平文の Deploy Key を残さない
 
 ### 同期とインデックス
 
@@ -338,8 +340,11 @@ FIELD_ENCRYPTION_KEY=...      # Fernet key（MFA secret と Deploy Key の暗号
 ```
 
 vault の接続情報（リポジトリ URL・branch・commit author・Deploy Key）は `.env` に**書かない**。
-画面で設定して DB（`vault.VaultConfig`）に入る。サーバ側の vault 関連設定は
-`VAULT_DATA_DIR`（clone・鍵・ロックを置く親ディレクトリ）だけで、compose が `/vault-data` を渡す。
+画面で設定して DB（`vault.VaultConfig`）に入る。サーバ側の vault 関連設定は次の 3 つだけ:
+
+- `VAULT_DATA_DIR` — clone・鍵・ロックを置く親ディレクトリ（compose が `/vault-data` を渡す）
+- `VAULT_ALLOWED_GIT_HOSTS` — clone を許可する git ホスト（既定 `github.com,gitlab.com,bitbucket.org,codeberg.org`）。自前の git ホストを使うときだけ足す
+- `THROTTLE_VAULT_CONFIG_RATE` — Deploy Key 生成と接続テストのレート制限（PROD 既定 `10/m`、それ以外は無効）
 
 ## Frontend Coding Rules
 - frontend を変更する前に `vault-web-core/frontend-sveltekit/CODING_POLICY.md` を確認すること。

@@ -5,7 +5,7 @@
 ## 前提条件
 1. DNS: `vault.example.com` がサーバを向いていること
 2. サーバ上の共有 `nginx-proxy` コンテナが 80/443 を持ち、Let's Encrypt の証明書を発行できること
-3. vault リポジトリに、このサーバ用の Deploy Key（**Allow write access**）が登録済みであること
+3. vault リポジトリの Deploy Key は、起動後に各ユーザーが `/settings/vault` で生成して自分で登録する（サーバに鍵ファイルは置かない）
 4. メール送信用に AWS SES が利用可能であること（パスワードリセット・MFA 通知など。個人利用なら console backend のままでも動く）
 
 ## 配置
@@ -14,7 +14,6 @@
 /home/webapp/obsidian-vault-web/
 └── vault-web-core/
     ├── .env                        # 本番値
-    ├── secrets/vault_deploy_key    # 600。repo には含めない
     ├── docker-compose.yml
     └── docker-compose.proxy.yml
 ```
@@ -27,14 +26,14 @@
 - `DB_NAME` / `DB_USER` / `DB_PASSWORD`（生成した値）
 - `FIELD_ENCRYPTION_KEY`（本番用 Fernet キー）
 - `ANTHROPIC_API_KEY`（必要なら `ANTHROPIC_WORKSPACE_ID`）、`OPENAI_API_KEY`
-- `VAULT_REPO_URL`（vault の SSH URL）、`VAULT_BRANCH=main`（本番は main に push する）
+- vault の接続情報は `.env` には無い（ユーザーごとに DB。`/settings/vault` で設定）
 - `EMAIL_SERVICE_PROVIDER=amazon_ses` と SES の認証情報（使う場合）
 - `JWT_ACCESS_TOKEN_LIFETIME_MINUTES`, `JWT_REFRESH_TOKEN_LIFETIME_DAYS`, `MAX_UPLOAD_SIZE`
 
 Google OAuth は第1段階では未設定でよい（email/password + MFA でログインする）。
 
 ## デプロイ手順
-1. リポジトリを配置し、`secrets/vault_deploy_key` を置いて `chmod 600` する
+1. リポジトリを配置する
 2. ビルドして起動する（共有 proxy 構成）
    ```bash
    cd /home/webapp/obsidian-vault-web/vault-web-core
@@ -50,15 +49,16 @@ Google OAuth は第1段階では未設定でよい（email/password + MFA でロ
    ```bash
    docker compose -f docker-compose.yml -f docker-compose.proxy.yml exec backend python manage.py createsuperuser
    ```
-5. vault を clone して初回インデックスを作る（数分。embedding 込み）
-   ```bash
-   docker compose -f docker-compose.yml -f docker-compose.proxy.yml exec backend python manage.py reindex_vault
-   ```
-6. ブラウザでログイン → 「同期」 → `/vault` にツリーが出ることを確認する
+5. ブラウザでログイン → `/settings/vault` で Deploy Key を生成 → vault リポジトリに write 権限で登録 → リポジトリ URL とブランチを保存 → 接続テスト
+6. 「同期」を押して clone と初回インデックスを作る（数分。embedding 込み。コマンドで行うなら `python manage.py reindex_vault --user <email>`）→ `/vault` にツリーが出ることを確認する
 7. ログイン後に `/settings/account` で MFA（TOTP）を有効にする
 
 ## 運用
-- backend は非 root（`appuser`）で動く。`/vault-data` ボリュームは Dockerfile で `appuser` 所有にしてあるが、古いイメージで作られたボリュームが root 所有のままなら `docker compose exec -u root backend chown -R appuser:appuser /vault-data` で直す
+- backend は非 root（`appuser`）で動く。`/vault-data` ボリューム（ユーザーごとに `<user.id>/repo`、`ssh`、`vault.lock`）は Dockerfile で `appuser` 所有にしてあるが、古いイメージで作られたボリュームが root 所有のままなら `docker compose exec -u root backend chown -R appuser:appuser /vault-data` で直す
+- **migration `vault.0002_multitenant` は実質ロールバック不可**（`VaultConfig` テーブルと `Note.user` / `SyncState.user` を作り、旧来の `path` 単独一意制約を張り替える）。適用前に必ず `pg_dump -Fc` を取り、**利用者がちょうど 1 人であることを確認してから流す**。既存の索引が残っているのに利用者が 1 人でない場合、migration は例外（`AmbiguousVaultOwnerError`）で止まる（embedding 済みの索引を黙って捨てないため）。止まったら利用者を 1 人にするか、索引を捨ててよいなら `vault_note` / `vault_syncstate` を空にしてから再実行する
+- `.env` + `secrets/vault_deploy_key` 方式からの移行は `python manage.py vault_config_import --user <email> --repo-url <url> --branch main --deploy-key-file /run/secrets/vault_deploy_key --adopt-clone /vault-data/repo`（mount を外す前に実行）
+- `repo_url` は `VAULT_ALLOWED_GIT_HOSTS`（既定 `github.com,gitlab.com,bitbucket.org,codeberg.org`）のホストへの SSH のみ受け付ける。自前の git ホストを使う場合はここに足す
+- 利用者を削除すると `VaultConfig` の `pre_delete` で `<VAULT_DATA_DIR>/<user.id>/`（clone と Deploy Key の秘密鍵）も消える。volume に平文の鍵を残さないための仕組みなので、消えていることを削除後に確認する
 - **backend / frontend を再ビルド・再起動したら nginx-proxy も再起動する**（upstream の IP キャッシュ）
 - vault の clone は volume `vault_repo`（`/vault-data`）にある。`docker compose down -v` は絶対に使わない
 - PC 側で main に push したあと、Web で「同期」を押せば差分だけ再インデックスされる（Webhook は第5段階で追加予定）

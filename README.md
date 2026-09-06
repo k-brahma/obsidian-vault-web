@@ -20,7 +20,7 @@ stores a search index on the server, so you can stop using it at any time and yo
 - **Quick capture** – title + body → a new file in `00_Inbox/YYYY-MM-DD-<title>.md`, committed and pushed
 - **AI concierge** – RAG chat (Claude) that cites the notes it used as `[[Note#Heading]]` links; read-only
 - **Sync** – one button pulls the repository and re-indexes only the files that changed
-- **Single-user by design** – no public sign-up; the account is created on the server. Email/password + TOTP MFA
+- **Multi-tenant, no public sign-up** – accounts are created on the server; each user has an isolated vault configuration, clone and index. Email/password + TOTP MFA
 
 ## Design principles
 
@@ -28,7 +28,7 @@ stores a search index on the server, so you can stop using it at any time and yo
 2. The web app **never edits existing notes** (avoids conflicts with unpushed desktop changes);
    it only adds new files under the inbox folder. Existing notes link out to GitHub for editing.
 3. The AI has **no write access** to the vault. Chat history stays in PostgreSQL, not in the vault.
-4. Git access uses a repository-scoped **deploy key** (write) stored outside the repo.
+4. Git access uses a repository-scoped **deploy key** (write) generated per user and stored encrypted.
 
 ## Stack
 
@@ -39,35 +39,39 @@ Anthropic API (answers) · OpenAI embeddings (`text-embedding-3-small`, optional
 
 ```bash
 cd vault-web-core
-cp .env.example .env            # fill in ANTHROPIC_API_KEY, OPENAI_API_KEY (optional), FIELD_ENCRYPTION_KEY, VAULT_REPO_URL
-mkdir -p secrets
-ssh-keygen -t ed25519 -N "" -f secrets/vault_deploy_key -C "obsidian-vault-web"
-# Register secrets/vault_deploy_key.pub on your vault repository as a deploy key WITH write access.
-
+cp .env.example .env            # fill in ANTHROPIC_API_KEY, OPENAI_API_KEY (optional), FIELD_ENCRYPTION_KEY
 docker compose -f docker-compose.dev.yml up -d --build
-docker compose -f docker-compose.dev.yml exec backend python manage.py createsuperuser   # the only account
-docker compose -f docker-compose.dev.yml exec backend python manage.py reindex_vault      # first full index
+docker compose -f docker-compose.dev.yml exec backend python manage.py createsuperuser   # accounts are created on the server
 ```
 
-Open http://localhost:5173, log in, press **同期 (Sync)**, and browse your vault.
-If several projects run on the same machine, add `-f docker-compose.local-ports.yml` (see `PROJECT.md`).
+Open http://localhost:5173, log in, and go to **Vault 設定** (`/settings/vault`):
 
-Set `VAULT_BRANCH` if the app should work on a branch other than `main`
-(handy while developing: test memos land on a branch instead of your real `main`).
+1. Generate a deploy key and register the public key on your vault repository
+   (Settings → Deploy keys, **Allow write access**).
+2. Enter the SSH URL of the repository (`git@github.com:you/your-vault.git`), the branch, and save.
+3. Run the connection test, then press **同期 (Sync)** to clone and index the vault.
+
+Every account has its own configuration, deploy key, clone and index; nothing is shared between users.
+If several projects run on the same machine, add `-f docker-compose.local-ports.yml` (see `PROJECT.md`).
 
 ## Configuration
 
+Per-user settings (repository URL, branch, author, inbox folder, excluded folders, GitHub link
+template, deploy key) live in the database and are edited on `/settings/vault`. The private key is
+stored encrypted with `FIELD_ENCRYPTION_KEY` and never leaves the server.
+
+Server-wide environment variables:
+
 | Variable | Meaning |
 |---|---|
-| `VAULT_REPO_URL` | SSH URL of the vault repository (required) |
-| `VAULT_BRANCH` | Branch to pull from / push to (default `main`) |
-| `VAULT_GITHUB_BLOB_URL` | Template for "open on GitHub" links; derived automatically for GitHub URLs |
-| `VAULT_INBOX_DIR` | Folder for quick captures (default `00_Inbox`) |
-| `VAULT_INDEX_EXCLUDE_DIRS` | Top-level folders excluded from the index (default `scripts,tmp,logs,config,templates`) |
+| `VAULT_DATA_DIR` | Parent directory for per-user clones, keys and locks (default `/vault-data` in Docker) |
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Answer generation |
 | `OPENAI_API_KEY` | Embeddings. Leave empty to run keyword search only |
+| `FIELD_ENCRYPTION_KEY` | Fernet key used for MFA secrets and deploy keys |
 
 See `vault-web-core/.env.example` for the full list and `API_CONTRACT.md` for the HTTP API.
+Existing deployments that used `VAULT_*` variables and `secrets/vault_deploy_key` can be migrated with
+`python manage.py vault_config_import --user <email> --repo-url <url> --deploy-key-file <path> --adopt-clone <dir>`.
 
 ## Repository layout
 
@@ -75,8 +79,7 @@ See `vault-web-core/.env.example` for the full list and `API_CONTRACT.md` for th
 vault-web-core/
 ├── backend/            Django + Django Ninja (accounts, vault)
 ├── frontend-sveltekit/ SvelteKit 5 app
-├── docker-compose*.yml dev / prod / local-ports / shared-proxy overrides
-└── secrets/            deploy key (git-ignored)
+└── docker-compose*.yml dev / prod / local-ports / shared-proxy overrides
 ```
 
 Developer rules (environment checks, restart rules, test commands) are in `PROJECT.md`.

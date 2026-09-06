@@ -2,7 +2,10 @@
 
 from datetime import datetime
 
-from ninja import Schema
+from ninja import Field, Schema
+
+#: capture のタイトル上限（``vault.services.MAX_CAPTURE_TITLE_CHARS`` と揃える）。
+MAX_CAPTURE_TITLE_CHARS = 100
 
 
 class ErrorSchema(Schema):
@@ -95,7 +98,13 @@ class SearchResponseSchema(Schema):
 
 
 class CaptureInSchema(Schema):
-    title: str = ''
+    """クイックメモの入力。
+
+    ``title`` はそのままファイル名になるため上限を設ける。サービス層でも
+    ``title too long``（400）として二重に止める。
+    """
+
+    title: str = Field('', max_length=MAX_CAPTURE_TITLE_CHARS)
     body: str = ''
 
 

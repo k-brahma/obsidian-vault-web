@@ -12,11 +12,14 @@
 import json
 import logging
 
+from django.conf import settings
+from django.db import transaction
 from django.db.models import Count, Q
 from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from ninja import Router, Status
 from ninja.errors import HttpError
+from ninja.throttling import AuthRateThrottle
 
 from accounts.auth import AuthBearer
 
@@ -63,12 +66,15 @@ from .services import (
     get_vault_config,
     get_vault_service,
     reset_data,
+    user_lock,
 )
 from .validators import (
     VaultConfigError,
     default_index_exclude_dirs,
     validate_branch,
     validate_exclude_dirs,
+    validate_git_author_email,
+    validate_git_author_name,
     validate_github_blob_url,
     validate_inbox_dir,
     validate_repo_url,
@@ -88,12 +94,25 @@ MAX_SEARCH_LIMIT = 50
 #: 設定が無いユーザーへ返す定型メッセージ（frontend が 409 で分岐する）。
 NOT_CONFIGURED_DETAIL = 'vault not configured'
 
+#: ロック競合時の定型メッセージ（sync / capture / 設定変更で共通）。
+BUSY_DETAIL = 'sync already running'
+
+# 外部へ出ていく設定操作（鍵生成・接続テスト）のレート制限。ユーザー単位で数え、
+# 空文字なら無効（PROD 以外の既定）。鍵生成の連打と、ls-remote を使った到達性の
+# 総当たりを抑えるのが目的。
+vault_config_throttle = (
+    [AuthRateThrottle(settings.THROTTLE_VAULT_CONFIG_RATE)]
+    if settings.THROTTLE_VAULT_CONFIG_RATE
+    else []
+)
+
 
 def require_service(request) -> VaultService:
     """ログイン中ユーザーの :class:`VaultService` を返す。無ければ 409。
 
     §1〜§5 の入口をここ 1 本に集約し、設定の有無の判定を各エンドポイントに
-    散らさないための helper。
+    散らさないための helper。チャットも §5 なので同じ扱いにする（設定の無い
+    ユーザーはスレッドの作成・閲覧・削除もできない）。
     """
     try:
         return get_vault_service(request.auth)
@@ -146,7 +165,7 @@ def sync_vault(request):
     try:
         return Status(200, sync_and_index(service))
     except VaultBusyError:
-        raise HttpError(409, 'sync already running') from None
+        raise HttpError(409, BUSY_DETAIL) from None
     except VaultGitError as exc:
         logger.warning('sync failed: %s', exc)
         raise HttpError(502, 'failed to synchronize with the remote repository') from None
@@ -270,7 +289,7 @@ def search_notes(request, q: str, limit: int = DEFAULT_SEARCH_LIMIT):
 # ---------------------------------------------------------------------------
 @router.post(
     '/capture/',
-    response={201: CaptureResultSchema, 409: ErrorSchema, 502: ErrorSchema},
+    response={201: CaptureResultSchema, 400: ErrorSchema, 409: ErrorSchema, 502: ErrorSchema},
 )
 def capture_note(request, payload: CaptureInSchema):
     """Inbox に新規ノートを作り、commit・push する。"""
@@ -285,7 +304,9 @@ def capture_note(request, payload: CaptureInSchema):
                 logger.warning('pull before capture failed: %s', exc)
             result = service.create_inbox_note(payload.title, payload.body)
     except VaultBusyError:
-        raise HttpError(409, 'sync already running') from None
+        raise HttpError(409, BUSY_DETAIL) from None
+    except VaultPathError as exc:
+        raise HttpError(400, str(exc)) from None
     except VaultPushError:
         raise HttpError(502, 'the note was committed locally but could not be pushed') from None
     except VaultGitError as exc:
@@ -298,19 +319,21 @@ def capture_note(request, payload: CaptureInSchema):
 # ---------------------------------------------------------------------------
 # AI コンシェルジュ
 # ---------------------------------------------------------------------------
-@router.get('/chat/threads/', response=list[ThreadSummarySchema])
+@router.get('/chat/threads/', response={200: list[ThreadSummarySchema], 409: ErrorSchema})
 def list_threads(request):
     """ログイン中ユーザーのスレッド一覧（更新の新しい順）。"""
-    return (
+    require_service(request)
+    return Status(200, list(
         ChatThread.objects.filter(user=request.auth)
         .annotate(message_count=Count('messages'))
         .order_by('-updated_at')
-    )
+    ))
 
 
-@router.post('/chat/threads/', response={201: ThreadSummarySchema})
+@router.post('/chat/threads/', response={201: ThreadSummarySchema, 409: ErrorSchema})
 def create_thread(request, payload: ThreadCreateSchema):
     """空のスレッドを作る。"""
+    require_service(request)
     thread = ChatThread.objects.create(user=request.auth, title=(payload.title or '')[:200])
     return Status(201, {
         'id': thread.id,
@@ -321,9 +344,13 @@ def create_thread(request, payload: ThreadCreateSchema):
     })
 
 
-@router.get('/chat/threads/{int:thread_id}/', response={200: ThreadDetailSchema, 404: ErrorSchema})
+@router.get(
+    '/chat/threads/{int:thread_id}/',
+    response={200: ThreadDetailSchema, 404: ErrorSchema, 409: ErrorSchema},
+)
 def get_thread(request, thread_id: int):
     """スレッド 1 件を発言込みで返す。"""
+    require_service(request)
     thread = get_object_or_404(ChatThread, id=thread_id, user=request.auth)
     return Status(200, {
         'id': thread.id,
@@ -334,9 +361,13 @@ def get_thread(request, thread_id: int):
     })
 
 
-@router.delete('/chat/threads/{int:thread_id}/', response={204: None, 404: ErrorSchema})
+@router.delete(
+    '/chat/threads/{int:thread_id}/',
+    response={204: None, 404: ErrorSchema, 409: ErrorSchema},
+)
 def delete_thread(request, thread_id: int):
     """スレッドを削除する（発言も cascade で消える）。"""
+    require_service(request)
     thread = get_object_or_404(ChatThread, id=thread_id, user=request.auth)
     thread.delete()
     return Status(204, None)
@@ -353,8 +384,8 @@ def send_chat_message(request, thread_id: int, payload: ChatSendSchema):
     - ``data: {"done": true, "message_id": N}`` … 完了（保存済み assistant の id）
     - ``data: {"error": "..."}`` … 失敗
     """
-    thread = get_object_or_404(ChatThread, id=thread_id, user=request.auth)
     service = require_service(request)
+    thread = get_object_or_404(ChatThread, id=thread_id, user=request.auth)
 
     question = payload.message
     ChatMessage.objects.create(thread=thread, role=ChatMessage.ROLE_USER, content=question)
@@ -451,81 +482,126 @@ def get_config(request):
     return serialize_config(get_vault_config(request.auth))
 
 
-@router.put('/config/', response={200: VaultConfigSaveResultSchema, 400: ErrorSchema})
+@router.put(
+    '/config/', response={200: VaultConfigSaveResultSchema, 400: ErrorSchema, 409: ErrorSchema}
+)
 def put_config(request, payload: VaultConfigInSchema):
     """設定を作成 / 更新する。
 
     ``repo_url`` か ``branch`` が変わったら、索引は旧リポジトリのものになるため
     clone と ``Note`` / ``NoteChunk`` / ``SyncState`` を捨てる（``reset: true``）。
     チャット履歴は残す。
+
+    **ユーザーのロックを取ってから行う。** sync / capture と並走すると、実行中の
+    作業ツリーを消してしまう。ロック中は 409。
     """
     try:
         repo_url = validate_repo_url(payload.repo_url)
         branch = validate_branch(payload.branch)
+        author_name = validate_git_author_name(payload.git_author_name)
+        author_email = validate_git_author_email(payload.git_author_email)
         inbox_dir = validate_inbox_dir(payload.inbox_dir)
         exclude_dirs = validate_exclude_dirs(payload.index_exclude_dirs)
         blob_url = validate_github_blob_url(payload.github_blob_url)
     except VaultConfigError as exc:
         raise HttpError(400, str(exc)) from None
 
-    config = get_vault_config(request.auth)
-    if config is None:
-        config = VaultConfig(user=request.auth)
-        needs_reset = False
-    else:
-        needs_reset = bool(config.repo_url) and (
-            config.repo_url != repo_url or config.branch != branch
-        )
+    try:
+        with user_lock(request.auth), transaction.atomic():
+            config = _locked_config(request.auth)
+            if config is None:
+                config = VaultConfig(user=request.auth)
+                needs_reset = False
+            else:
+                needs_reset = bool(config.repo_url) and (
+                    config.repo_url != repo_url or config.branch != branch
+                )
 
-    if needs_reset:
-        reset_data(config)
+            if needs_reset:
+                reset_data(config)
 
-    config.repo_url = repo_url
-    config.branch = branch
-    config.git_author_name = (payload.git_author_name or 'vault-web')[:200]
-    config.git_author_email = (payload.git_author_email or 'vault-web@localhost')[:254]
-    config.inbox_dir = inbox_dir
-    config.index_exclude_dirs = exclude_dirs
-    config.github_blob_url = blob_url
-    config.save()
+            config.repo_url = repo_url
+            config.branch = branch
+            config.git_author_name = author_name
+            config.git_author_email = author_email
+            config.inbox_dir = inbox_dir
+            config.index_exclude_dirs = exclude_dirs
+            config.github_blob_url = blob_url
+            config.save()
+            body = {**serialize_config(config), 'reset': needs_reset}
+    except VaultBusyError:
+        raise HttpError(409, BUSY_DETAIL) from None
 
-    return Status(200, {**serialize_config(config), 'reset': needs_reset})
+    return Status(200, body)
 
 
-@router.delete('/config/', response={204: None})
+def _locked_config(user) -> VaultConfig | None:
+    """設定行を ``SELECT ... FOR UPDATE`` で取る（``transaction.atomic`` 内で使う）。
+
+    ファイルロックはプロセス間の直列化にしか効かないので、複数の worker / ホストが
+    同じ行を同時に書き換えないよう DB 側でも押さえる。
+    """
+    return VaultConfig.objects.select_for_update().filter(user=user).first()
+
+
+@router.delete('/config/', response={204: None, 409: ErrorSchema})
 def delete_config(request):
-    """設定・鍵・clone・索引を削除する（チャット履歴は残す）。"""
-    config = get_vault_config(request.auth)
-    if config is not None:
-        reset_data(config)
-        config.delete()
+    """設定・鍵・clone・索引を削除する（チャット履歴は残す）。
+
+    ``PUT`` と同じくユーザーのロックの内側で行う。ロック中は 409。
+    """
+    try:
+        with user_lock(request.auth), transaction.atomic():
+            config = _locked_config(request.auth)
+            if config is not None:
+                reset_data(config)
+                config.delete()
+    except VaultBusyError:
+        raise HttpError(409, BUSY_DETAIL) from None
+
     return Status(204, None)
 
 
-@router.post('/config/deploy-key/', response={200: DeployKeySchema})
+@router.post(
+    '/config/deploy-key/',
+    response={200: DeployKeySchema, 409: ErrorSchema},
+    throttle=vault_config_throttle,
+)
 def create_deploy_key(request):
     """新しい ed25519 の Deploy Key を生成して保存する（既存の鍵は置き換え）。
 
     設定がまだ無ければ既定値の ``VaultConfig`` を作ってから鍵を付ける
     （``repo_url`` は空のまま）。応答に秘密鍵は含めない。
-    """
-    config = get_vault_config(request.auth)
-    if config is None:
-        config = VaultConfig.objects.create(user=request.auth)
 
-    result = generate_deploy_key(config)
-    config.save(
-        update_fields=[
-            'deploy_key_private_encrypted',
-            'deploy_key_public',
-            'deploy_key_fingerprint',
-            'updated_at',
-        ]
-    )
+    鍵を差し替えると ``ssh/id_key`` も書き換わるため、git 操作と並走しないよう
+    ユーザーのロックの内側で行う。ロック中は 409。
+    """
+    try:
+        with user_lock(request.auth), transaction.atomic():
+            config = _locked_config(request.auth)
+            if config is None:
+                config = VaultConfig.objects.create(user=request.auth)
+
+            result = generate_deploy_key(config)
+            config.save(
+                update_fields=[
+                    'deploy_key_private_encrypted',
+                    'deploy_key_public',
+                    'deploy_key_fingerprint',
+                    'updated_at',
+                ]
+            )
+    except VaultBusyError:
+        raise HttpError(409, BUSY_DETAIL) from None
+
     return Status(200, result)
 
 
-@router.post('/config/test/', response={200: ConnectionTestSchema, 400: ErrorSchema})
+@router.post(
+    '/config/test/',
+    response={200: ConnectionTestSchema, 400: ErrorSchema},
+    throttle=vault_config_throttle,
+)
 def test_config(request):
     """保存済みの設定と鍵で ``git ls-remote`` を実行して到達確認する。
 

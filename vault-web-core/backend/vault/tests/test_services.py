@@ -4,6 +4,8 @@
 SSH 周りのテストは DB に保存した鍵から書き出されることを確認する。
 """
 
+import os
+import shutil
 import stat
 import subprocess
 
@@ -239,6 +241,116 @@ class TestVaultServiceCreateInboxNote:
         assert 'Add inbox note: 送れないメモ' in log.stdout
 
 
+class TestVaultServiceInboxSafety:
+    """Inbox 経由で clone の外へ書けないことを確認する。
+
+    リポジトリの中身は GitHub 側から自由に変えられるので、``00_Inbox`` が
+    他テナントの領域を指す symlink に差し替えられている状況を想定する。
+    """
+
+    def _symlink_inbox_to(self, service, target) -> None:
+        """clone の ``00_Inbox`` を ``target`` を指す symlink に置き換える。"""
+        inbox = service.clone_dir / '00_Inbox'
+        shutil.rmtree(inbox)
+        target.mkdir(parents=True, exist_ok=True)
+        try:
+            inbox.symlink_to(target, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip('symlink is not supported in this environment')
+
+    def test_rejects_inbox_that_is_a_symlink_to_another_tenant(
+        self, service, other_user, vault_env
+    ):
+        """他ユーザーの領域を指す Inbox symlink への書き込みを拒否することを確認する。"""
+        victim = make_vault_config(other_user, 'git@github.com:example/other.git')
+        victim_inbox = victim.clone_dir / '00_Inbox'
+        self._symlink_inbox_to(service, victim_inbox)
+
+        with pytest.raises(VaultPathError):
+            service.create_inbox_note('侵入', '本文')
+
+        assert list(victim_inbox.iterdir()) == []
+
+    def test_rejects_inbox_symlink_pointing_outside_the_clone(self, service, tmp_path):
+        """clone の外を指す Inbox symlink を拒否することを確認する。"""
+        outside = tmp_path / 'outside-inbox'
+        self._symlink_inbox_to(service, outside)
+
+        with pytest.raises(VaultPathError):
+            service.create_inbox_note('外へ', '本文')
+
+        assert list(outside.iterdir()) == []
+
+    def test_rejects_inbox_ancestor_that_is_a_symlink(self, service, tmp_path):
+        """途中のディレクトリが symlink でも拒否することを確認する。"""
+        outside = tmp_path / 'nested-target'
+        outside.mkdir()
+        link = service.clone_dir / 'nested'
+        try:
+            link.symlink_to(outside, target_is_directory=True)
+        except (OSError, NotImplementedError):
+            pytest.skip('symlink is not supported in this environment')
+        service.inbox_dir = 'nested/inbox'
+
+        with pytest.raises(VaultPathError):
+            service.create_inbox_note('入れ子', '本文')
+
+        assert not (outside / 'inbox').exists()
+
+    def test_does_not_follow_a_symlinked_target_file(self, service, tmp_path):
+        """作成先が symlink でも実体を上書きしないことを確認する。"""
+        outside = tmp_path / 'victim.md'
+        outside.write_text('# 元の内容\n', encoding='utf-8')
+        now = timezone.localtime()
+        base, _ = service.build_inbox_filename('狙われたメモ', now)
+        link = service.clone_dir / '00_Inbox' / f'{base}.md'
+        try:
+            link.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            pytest.skip('symlink is not supported in this environment')
+
+        result = service.create_inbox_note('狙われたメモ', '新しい本文')
+
+        assert outside.read_text(encoding='utf-8') == '# 元の内容\n'
+        assert result['path'].endswith('-2.md')
+
+    def test_creates_the_note_normally_when_inbox_is_a_real_directory(self, service):
+        """通常のディレクトリなら従来どおり作成できることを確認する。"""
+        result = service.create_inbox_note('普通のメモ', '本文')
+
+        assert (service.clone_dir / result['path']).is_file()
+
+
+class TestVaultServiceCaptureTitleLimits:
+    def test_rejects_a_title_over_the_limit(self, service):
+        """上限を超えるタイトルは VaultPathError になることを確認する。"""
+        with pytest.raises(VaultPathError, match='title too long'):
+            service.build_inbox_filename('あ' * 101, timezone.localtime())
+
+    def test_accepts_a_title_at_the_limit(self, service):
+        """上限ちょうどのタイトルは通ることを確認する。"""
+        base, title = service.build_inbox_filename('あ' * 100, timezone.localtime())
+
+        assert title == 'あ' * 100
+        assert base
+
+    def test_truncates_the_filename_to_a_byte_budget(self, service):
+        """日本語タイトルでもファイル名がバイト長上限に収まることを確認する。
+
+        日本語は 1 文字 3 バイトなので、文字数だけ見ていると ENAMETOOLONG で
+        ファイル作成に失敗する。
+        """
+        base, _ = service.build_inbox_filename('あ' * 100, timezone.localtime())
+
+        assert len(base.encode('utf-8')) <= 200
+
+    def test_long_japanese_title_still_creates_a_file(self, service):
+        """長い日本語タイトルでも実際にファイルを作れることを確認する。"""
+        result = service.create_inbox_note('あ' * 100, '本文')
+
+        assert (service.clone_dir / result['path']).is_file()
+
+
 class TestVaultServicePull:
     def test_pulls_new_commit_from_remote(self, service, bare_repo, tmp_path):
         """リモートに積まれた commit を取り込むことを確認する。"""
@@ -344,11 +456,51 @@ class TestVaultServicePrepareSshCommand:
         written = vault_config.ssh_dir / 'id_key'
         assert written.is_file()
         assert stat.S_IMODE(written.stat().st_mode) == 0o600
+        assert stat.S_IMODE(vault_config.ssh_dir.stat().st_mode) == 0o700
         assert 'BEGIN OPENSSH PRIVATE KEY' in written.read_text(encoding='utf-8')
         assert f'-i {written}' in command
         assert 'IdentitiesOnly=yes' in command
         assert 'StrictHostKeyChecking=accept-new' in command
+        assert 'ConnectTimeout=5' in command
         assert str(vault_config.ssh_dir / 'known_hosts') in command
+
+    def test_key_is_never_world_readable_even_under_a_loose_umask(self, vault_config):
+        """umask が緩くても 0600 以外にならないことを確認する。
+
+        ``write_text`` してから ``chmod`` する実装だと、この umask で一瞬
+        group / other から読める窓ができる。
+        """
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        previous = os.umask(0o000)
+        try:
+            VaultService(vault_config)._prepare_ssh_command()
+        finally:
+            os.umask(previous)
+
+        key_path = vault_config.ssh_dir / 'id_key'
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+        assert stat.S_IMODE(vault_config.ssh_dir.stat().st_mode) == 0o700
+
+    def test_replaces_a_symlinked_key_path(self, vault_config, tmp_path):
+        """鍵の置き場が symlink に差し替えられていても実体を書き換えないことを確認する。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        outside = tmp_path / 'attacker-target'
+        outside.write_text('untouched\n', encoding='utf-8')
+        vault_config.ssh_dir.mkdir(parents=True, exist_ok=True)
+        key_path = vault_config.ssh_dir / 'id_key'
+        try:
+            key_path.symlink_to(outside)
+        except (OSError, NotImplementedError):
+            pytest.skip('symlink is not supported in this environment')
+
+        VaultService(vault_config)._prepare_ssh_command()
+
+        assert outside.read_text(encoding='utf-8') == 'untouched\n'
+        assert not key_path.is_symlink()
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+        assert 'BEGIN OPENSSH PRIVATE KEY' in key_path.read_text(encoding='utf-8')
 
     def test_rewrites_the_key_only_when_the_content_changes(self, vault_config):
         """内容が同じなら書き直さず、変わったら反映することを確認する。"""

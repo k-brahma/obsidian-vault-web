@@ -150,8 +150,17 @@ export const vaultService = {
   },
 }
 
+// backend が返す定型 detail の日本語表示（それ以外の detail はそのまま出す）
+const KNOWN_DETAILS = {
+  'sync already running': '同期または保存を実行中です。しばらく待ってからやり直してください。',
+  'vault not configured': 'vault が未設定です。Vault 設定から接続情報を登録してください。',
+  'title too long': 'タイトルが長すぎます（100 文字まで）。',
+}
+
 export function getVaultError(error, fallback = '処理に失敗しました。') {
-  return error?.response?.data?.detail || error?.message || fallback
+  const detail = error?.response?.data?.detail || error?.detail || ''
+  if (detail && KNOWN_DETAILS[detail]) return KNOWN_DETAILS[detail]
+  return detail || error?.message || fallback
 }
 
 export function isVaultNotConfigured(error) {

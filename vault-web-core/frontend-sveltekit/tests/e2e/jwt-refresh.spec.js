@@ -23,6 +23,21 @@ function mockUser() {
 
 async function mockCurrentApp(page) {
   await page.route('**/api/auth/me**', (route) => json(route, mockUser()))
+  // capture 画面が初期表示で呼ぶ。実 backend に当てると mock JWT が 401 になり refresh 連鎖で描画が遅れる
+  await page.route('**/api/vault/status/**', (route) =>
+    json(route, {
+      branch: 'main',
+      head_commit: null,
+      head_committed_at: null,
+      last_synced_at: null,
+      last_indexed_at: null,
+      note_count: 0,
+      chunk_count: 0,
+      embedding_enabled: false,
+      github_repo_url: '',
+      configured: true,
+    })
+  )
 }
 
 test.describe('JWT Token Refresh', () => {

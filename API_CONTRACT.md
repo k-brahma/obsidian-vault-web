@@ -157,7 +157,7 @@ vault の `.md` を含むディレクトリツリー。除外ディレクトリ�
 {"title": "思いついたこと", "body": "本文（Markdown）"}
 ```
 
-- `title` は任意。空なら `YYYY-MM-DD-HHMM-memo` を使う。
+- `title` は任意（**100 文字まで**。超えると 400 `title too long`）。空なら `YYYY-MM-DD-HHMM-memo` を使う。ファイル名は UTF-8 で 200 バイトに切り詰める。
 - 保存先は `00_Inbox/YYYY-MM-DD-<title>.md`。同名があれば `-2`, `-3` …。
 - ファイル名に使えない文字（`/ \ : * ? " < > |`）は `-` に置換。
 - ファイル内容:
@@ -273,7 +273,7 @@ vault の接続情報は `.env` ではなく DB の `VaultConfig`（ユーザー
 
 - clone 先: `<VAULT_DATA_DIR>/<user.id>/repo`、鍵: `<VAULT_DATA_DIR>/<user.id>/ssh/`、ロック: `<VAULT_DATA_DIR>/<user.id>/vault.lock`。ユーザーをまたいで共有しない。
 - Deploy Key の秘密鍵は DB に **暗号化**（`FIELD_ENCRYPTION_KEY`、MFA secret と同じ方式）して保存し、API からは**絶対に返さない**。返すのは公開鍵と fingerprint だけ。
-- `repo_url` は SSH 形式のみ受け付ける: `git@host:owner/repo.git` または `ssh://git@host/owner/repo.git`。`-` 始まり・空白・`ext::`・`file://`・ローカルパス・`https://` は 400。`branch` は `git check-ref-format --branch` に通る名前のみ（`-` 始まり不可）。
+- `repo_url` は SSH 形式のみ受け付ける: `git@host:owner/repo.git` または `ssh://git@host/owner/repo.git`。`-` 始まり・空白・`ext::`・`file://`・ローカルパス・`https://` は 400。さらに **SSH ユーザーは `git` のみ、ホストはサーバ設定 `VAULT_ALLOWED_GIT_HOSTS`（既定 `github.com` / `gitlab.com` / `bitbucket.org` / `codeberg.org`）に完全一致するもののみ、IP アドレス表記とポート指定は不可**（内部ネットワークへの到達確認に使われないようにするため）。`branch` は `git check-ref-format --branch` に通る名前のみ（`-` 始まり不可）。
 - `repo_url` か `branch` を変更したら、そのユーザーの clone・`Note`・`NoteChunk`・`SyncState` を破棄する（索引は旧リポジトリのものなので）。チャット履歴は残す。レスポンスに `"reset": true` を含める。
 - 設定が無い状態で §1〜§5 の API（`status/` を除く）を呼ぶと `409 {"detail": "vault not configured"}`。frontend は 409 を受けたら `/settings/vault` へ誘導する。
 
@@ -313,10 +313,12 @@ vault の接続情報は `.env` ではなく DB の `VaultConfig`（ユーザー
 }
 ```
 
-- 無ければ作成、あれば更新。`github_blob_url` が空なら GitHub の URL から自動導出（GitHub 以外は空 = リンクなし）。
+- 無ければ作成、あれば更新。`github_blob_url` が空なら GitHub の URL から自動導出（GitHub 以外は空 = リンクなし）。値を入れる場合は `https://` 始まりで `{path}` を含み、置換子は `{branch}` と `{path}` だけ（他の `{`・`}` は 400）。
 - `inbox_dir` はパスの安全規則（相対・`..` なし・ドット始まりなし）に従う 1 階層以上のディレクトリ名。
+- `git_author_name`（100 文字まで）と `git_author_email`（254 文字まで）は、改行・制御文字・`<`・`>` を含められない。`git_author_email` は簡易的な形式チェックを通る必要がある。
 - レスポンスは `GET` と同じ形に `"reset": true|false` を足したもの。
 - 400: 検証エラー（`detail` に理由）。
+- 409: そのユーザーの同期 / クイックメモが実行中（設定変更は clone を消しうるので排他する）。`DELETE /config/` と `POST /config/deploy-key/` も同様。
 
 ### `POST /api/vault/config/deploy-key/`
 

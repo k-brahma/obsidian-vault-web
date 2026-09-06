@@ -100,9 +100,9 @@
     copyNotice = ''
     try {
       const result = await vaultService.generateDeployKey()
+      // configured はサーバ側の定義（repo_url が保存済みか）に従う。鍵の生成だけでは変えない
       config = {
         ...config,
-        configured: true,
         has_deploy_key: true,
         deploy_key_public: result.deploy_key_public,
         deploy_key_fingerprint: result.deploy_key_fingerprint,

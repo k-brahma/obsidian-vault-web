@@ -24,6 +24,8 @@ from .validators import (
     default_index_exclude_dirs,
     validate_branch,
     validate_exclude_dirs,
+    validate_git_author_email,
+    validate_git_author_name,
     validate_github_blob_url,
     validate_inbox_dir,
     validate_repo_url,
@@ -137,6 +139,8 @@ class VaultConfig(models.Model):
             if self.repo_url:
                 self.repo_url = validate_repo_url(self.repo_url)
             self.branch = validate_branch(self.branch)
+            self.git_author_name = validate_git_author_name(self.git_author_name)
+            self.git_author_email = validate_git_author_email(self.git_author_email)
             self.inbox_dir = validate_inbox_dir(self.inbox_dir)
             self.index_exclude_dirs = validate_exclude_dirs(self.index_exclude_dirs)
             self.github_blob_url = validate_github_blob_url(self.github_blob_url)

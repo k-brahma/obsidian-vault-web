@@ -6,7 +6,7 @@
 - 削除確認トークンの生成・保存（ハッシュのみ）・検証・無効化
 - 削除予約の確定（``CustomUser`` の ``deletion_*`` フィールド更新）とキャンセル
 - 猶予期間を過ぎたアカウントの物理削除（行ロック + 予約状態の再確認付き）
-- 物理削除に伴うストレージファイルの削除
+- 物理削除に伴うストレージファイルの削除と、vault 作業領域（clone・Deploy Key）の削除
 - 監査ログ（:class:`AccountDeletionAuditLog`）の記録
 
 仕様の正は ``docs/ACCOUNT_DELETION_SPEC.md``。即時物理削除はしない。
@@ -14,12 +14,15 @@
 
 import logging
 import secrets
+import shutil
 from datetime import timedelta
 from hashlib import sha256
 
 from django.core.files.storage import default_storage
 from django.db import transaction
 from django.utils import timezone
+
+from vault.models import VaultConfig
 
 from .models import AccountDeletionAuditLog, AccountDeletionRequest, CustomUser
 
@@ -288,12 +291,16 @@ def cancel_deletion(user: CustomUser, *, now=None) -> None:
 
 
 def collect_account_file_names(user: CustomUser) -> list[str]:
-    """物理削除時にストレージから消すファイル名（storage key）を収集する。
+    """物理削除時に ``default_storage`` から消すファイル名（storage key）を収集する。
 
-    現状ユーザー紐付きのファイルはアバターのみ。ファイルを持つモデルを
+    現状ユーザー紐付きのストレージファイルはアバターのみ。ファイルを持つモデルを
     追加したら、ここに収集対象を足すこと。
 
     DB レコード自体は ``CASCADE`` で消えるため、ここではファイル名だけを返す。
+
+    **vault の作業領域はここには含めない。** あれは ``default_storage`` ではなく
+    サーバの volume 上にあり、``vault.signals`` が ``VaultConfig`` の
+    ``pre_delete`` で消す（``_purge_single_account`` も削除前に明示的に消す）。
     """
     file_names: list[str] = []
 
@@ -301,6 +308,28 @@ def collect_account_file_names(user: CustomUser) -> list[str]:
         file_names.append(user.avatar.name)
 
     return file_names
+
+
+def purge_vault_workspace(user: CustomUser) -> bool:
+    """そのユーザーの vault 作業領域（clone と Deploy Key）を volume から消す。
+
+    `default_storage` ではなくサーバのディスク上にあるため
+    :func:`collect_account_file_names` の経路には乗らない。行が消えたあとでは
+    ``<VAULT_DATA_DIR>/<user.id>/`` が誰のものか辿れなくなるので、**ユーザーを
+    消す前に**呼ぶ。失敗しても削除処理は止めない（消し残しはログで拾う）。
+
+    :return: 消すべきディレクトリがあり、実際に消せたら ``True``。
+    """
+    config = VaultConfig.objects.filter(user=user).first()
+    if config is None:
+        return False
+
+    data_dir = config.data_dir
+    shutil.rmtree(data_dir, ignore_errors=True)
+    if data_dir.exists():
+        logger.warning('Failed to remove vault workspace for account %s', user.id)
+        return False
+    return True
 
 
 def delete_storage_files(file_names: list[str]) -> list[str]:
@@ -365,6 +394,10 @@ def _purge_single_account(user_id, now) -> str:
 
             record_audit(user_id_text, AccountDeletionAuditLog.PURGE_STARTED)
             file_names = collect_account_file_names(user)
+            # vault の clone と平文の Deploy Key は volume 上にあり、行が消えると
+            # 持ち主を辿れなくなる。削除前にここで落としておく（cascade 時の
+            # vault.signals と二重だが、どちらが先でも消え残らないようにする）。
+            purge_vault_workspace(user)
             user.delete()
             record_audit(user_id_text, AccountDeletionAuditLog.PURGE_SUCCEEDED)
             transaction.on_commit(

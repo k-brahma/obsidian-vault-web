@@ -310,6 +310,15 @@ BACKEND_PUBLIC_URL = config('BACKEND_PUBLIC_URL', default='')
 # 作業領域だけで、配下に <user.id>/repo（clone）・<user.id>/ssh（鍵）・
 # <user.id>/vault.lock を作る。
 VAULT_DATA_DIR = config('VAULT_DATA_DIR', default=str(BASE_DIR / 'vault-data'))
+# clone を許可する git ホスト（カンマ区切り）。repo_url はここに完全一致する
+# ホストへの SSH（ユーザーは git、ポート指定なし）だけを受け付ける。任意ホストを
+# 許すと POST /config/test/ や POST /sync/ が内部ネットワークへの到達確認
+# （SSRF・ポート探索）の道具になるため。
+VAULT_ALLOWED_GIT_HOSTS = config(
+    'VAULT_ALLOWED_GIT_HOSTS',
+    default='github.com,gitlab.com,bitbucket.org,codeberg.org',
+    cast=lambda v: [s.strip() for s in v.split(',') if s.strip()],
+)
 
 # OpenAI（embedding 専用。回答生成は Anthropic）
 OPENAI_API_KEY = config('OPENAI_API_KEY', default='')
@@ -400,6 +409,11 @@ THROTTLE_PASSWORD_RESET_RATE = config(
 # refresh は正規利用でも定期的に叩かれるため login より緩めに。トークン総当たりではなく
 # リプレイ・濫用の抑制が目的。
 THROTTLE_REFRESH_RATE = config('THROTTLE_REFRESH_RATE', default='30/m' if ENV == 'PROD' else '')
+# vault の設定系のうち外部へ出ていく操作（Deploy Key 生成・接続テスト）。鍵生成の
+# 連打と、ls-remote を使った到達性の総当たりを抑える。
+THROTTLE_VAULT_CONFIG_RATE = config(
+    'THROTTLE_VAULT_CONFIG_RATE', default='10/m' if ENV == 'PROD' else ''
+)
 
 # ---------------------------------------------------------------------------
 # Production security hardening
