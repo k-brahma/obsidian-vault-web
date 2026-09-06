@@ -2169,3 +2169,35 @@ class TestNoteChunkIsolation:
 
         assert NoteChunk.objects.filter(note__user=user).count() == 1
         assert NoteChunk.objects.filter(note__user=other_user).count() == 1
+
+
+class TestPutConfigRestoresStagedDataOnFailure:
+    """repo 変更の退避後に DB 更新が失敗したら、clone と鍵を元の場所へ戻すことを確認する。"""
+
+    def test_restores_the_workspace_when_save_fails(
+        self, client, auth_headers, service, vault_config, user, monkeypatch
+    ):
+        clone_dir = vault_config.clone_dir
+        clone_dir.mkdir(parents=True, exist_ok=True)
+        (clone_dir / 'marker.md').write_text('# keep me', encoding='utf-8')
+
+        def boom(self, *args, **kwargs):
+            raise RuntimeError('db is down')
+
+        monkeypatch.setattr(VaultConfig, 'save', boom)
+
+        try:
+            response = client.put(
+                '/api/vault/config/',
+                data=json.dumps({'repo_url': 'git@github.com:example/other.git', 'branch': 'main'}),
+                content_type='application/json',
+                **auth_headers,
+            )
+        except RuntimeError:
+            response = None
+
+        assert response is None or response.status_code == 500
+        assert (clone_dir / 'marker.md').exists()
+        assert not staged_paths_for_user(user.id)
+        vault_config.refresh_from_db()
+        assert vault_config.repo_url != 'git@github.com:example/other.git'

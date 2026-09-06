@@ -409,8 +409,12 @@ def _iter_trash_entries():
         raise VaultError('the vault trash directory must not be a symlink')
     if not trash.is_dir():
         return []
-    # 旧版が 0755 で作った .trash も、読むたびに締め直す（平文の鍵と vault 全文が入る）
-    os.chmod(trash, 0o700)
+    # 旧版が 0755 で作った .trash も、読むたびに締め直す（平文の鍵と vault 全文が入る）。
+    # 所有者が違って締められなくても列挙自体は続ける（sync を 500 にしない）
+    try:
+        os.chmod(trash, 0o700)
+    except OSError:
+        logger.warning('could not tighten the mode of the vault trash directory')
     return sorted(trash.iterdir())
 
 

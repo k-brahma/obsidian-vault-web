@@ -597,11 +597,12 @@ def put_config(request, payload: VaultConfigInSchema):
                     config.repo_url != repo_url or config.branch != branch
                 )
 
+            moved = []
             if needs_reset:
                 # 502 に落とすのは reset の失敗だけ。ここを広く囲むと、
                 # 他の VaultError まで「作業領域を消せなかった」に化ける。
                 try:
-                    reset_data(config)
+                    moved = reset_data(config)['moved']
                 except VaultError as exc:
                     logger.error('failed to remove the vault workspace on reset: %s', exc)
                     raise HttpError(502, WORKSPACE_REMOVAL_FAILED_DETAIL) from None
@@ -613,7 +614,12 @@ def put_config(request, payload: VaultConfigInSchema):
             config.inbox_dir = inbox_dir
             config.index_exclude_dirs = exclude_dirs
             config.github_blob_url = blob_url
-            config.save()
+            try:
+                config.save()
+            except Exception:
+                # DB がロールバックされるので、退避済みの clone / 鍵も元の場所へ戻す
+                restore_staged(moved)
+                raise
             body = {**serialize_config(config), 'reset': needs_reset}
     except VaultBusyError:
         raise HttpError(409, BUSY_DETAIL) from None
