@@ -7,6 +7,7 @@
 
 import json
 import os
+import shutil
 import stat
 import threading
 from datetime import timedelta
@@ -1250,7 +1251,7 @@ class TestVaultConfigDeleteFailureIsVisible:
         """
         # reset_data を何もしない実装に差し替えて「消えなかった」状況を作る
         monkeypatch.setattr(
-            vault_api, 'reset_data', lambda config: {'notes': 0, 'sync_states': 0}
+            vault_api, 'reset_data', lambda config: {'notes': 0, 'sync_states': 0, 'moved': []}
         )
         monkeypatch.setattr(vault_signals, 'stage_workspace_for_removal', lambda user_id: None)
 
@@ -1260,6 +1261,38 @@ class TestVaultConfigDeleteFailureIsVisible:
         assert response.json()['detail'] == 'failed to remove vault workspace'
         assert VaultConfig.objects.filter(user=user).exists()
         assert vault_config.data_dir.exists()
+
+    def test_restores_the_workspace_when_the_delete_rolls_back(
+        self, client, auth_headers, service, vault_config, user, monkeypatch
+    ):
+        """502 でロールバックしたとき、退避済みの clone と鍵を元に戻すことを確認する。
+
+        退避（``os.rename``）は DB のロールバックでは戻らない。戻さないと
+        「設定行は残っているのに clone だけ ``.trash`` にある」状態になり、
+        利用者から見て vault が壊れる。
+        """
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        VaultService(vault_config)._prepare_ssh_command()
+        # data_dir を消せなかった状況を作る（signal 側も何もしない）
+        monkeypatch.setattr(vault_signals, 'stage_workspace_for_removal', lambda user_id: None)
+        real_reset = vault_api.reset_data
+
+        def _reset_but_leave_the_dir(config):
+            result = real_reset(config)
+            # 退避後に data_dir を作り直して「消えていない」状態にする
+            config.data_dir.mkdir(parents=True, exist_ok=True)
+            return result
+
+        monkeypatch.setattr(vault_api, 'reset_data', _reset_but_leave_the_dir)
+
+        response = client.delete('/api/vault/config/', **auth_headers)
+
+        assert response.status_code == 502
+        assert VaultConfig.objects.filter(user=user).exists()
+        assert (vault_config.clone_dir / '.git').exists()
+        assert (vault_config.ssh_dir / 'id_key').is_file()
+        assert staged_paths_for_user(vault_config.user_id) == []
 
     def test_returns_502_and_keeps_the_config(
         self, client, auth_headers, service, vault_config, user, monkeypatch
@@ -1301,6 +1334,134 @@ class TestVaultConfigDeleteFailureIsVisible:
         assert response.status_code == 502
         vault_config.refresh_from_db()
         assert vault_config.repo_url == original_repo_url
+
+
+class TestReadPathsDoNotMaterialiseTheKey:
+    """ロック外で走る読み出しが平文鍵を作り直さないことを確認する。
+
+    ``DELETE /config/`` の直後に読み出しが走ると、古い config を握ったまま
+    ``ssh/id_key`` を書き戻して、消したはずの秘密鍵を ``.trash`` の外へ
+    復活させてしまう。鍵の書き出しはリモート操作のときだけにする。
+    """
+
+    def _forget_key_file(self, service) -> Path:
+        """鍵をまだディスクに出していない状態にする。"""
+        key_path = service.config.ssh_dir / 'id_key'
+        shutil.rmtree(service.config.ssh_dir, ignore_errors=True)
+        service._ssh_command = None
+        return key_path
+
+    @pytest.fixture
+    def keyed_service(self, service, vault_config):
+        """鍵を保存済みのサービス（ファイルはまだ書き出していない）。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        return VaultService(vault_config)
+
+    def test_read_note_does_not_write_the_key(self, keyed_service):
+        """``read_note``（内部で git log を叩く）が鍵を書き出さないことを確認する。"""
+        key_path = self._forget_key_file(keyed_service)
+
+        keyed_service.read_note('40_Knowledge/sample.md')
+
+        assert not key_path.exists()
+
+    def test_list_tree_does_not_write_the_key(self, keyed_service):
+        """ツリー表示が鍵を書き出さないことを確認する。"""
+        key_path = self._forget_key_file(keyed_service)
+
+        keyed_service.list_tree()
+
+        assert not key_path.exists()
+
+    def test_head_info_does_not_write_the_key(self, keyed_service):
+        """``head_info``（git log）が鍵を書き出さないことを確認する。"""
+        key_path = self._forget_key_file(keyed_service)
+
+        assert keyed_service.head_info()[0]
+        assert not key_path.exists()
+
+    def test_remote_operations_still_write_the_key(self, keyed_service):
+        """fetch などのリモート操作では従来どおり書き出すことを確認する。"""
+        key_path = self._forget_key_file(keyed_service)
+
+        keyed_service.pull()
+
+        assert key_path.is_file()
+
+
+class TestConnectionTestRechecksAfterTheLock:
+    def test_returns_409_when_the_config_was_deleted(
+        self, client, auth_headers, service, vault_config, user, monkeypatch
+    ):
+        """ロック待ちの間に設定が消えていたら 409 にすることを確認する。
+
+        古い config のまま進むと、削除済みユーザーの作業領域と平文鍵を
+        作り直してしまう。ロック取得前の読み出しは古い行を返し、DB からは
+        既に消えている、という競合を再現する。
+        """
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        data_dir = vault_config.data_dir
+        stale = VaultConfig.objects.get(user=user)
+        VaultConfig.objects.filter(user=user).delete()
+        shutil.rmtree(data_dir, ignore_errors=True)
+        monkeypatch.setattr(vault_api, 'get_vault_config', lambda auth_user: stale)
+
+        response = client.post('/api/vault/config/test/', **auth_headers)
+
+        assert response.status_code == 409
+        assert response.json()['detail'] == 'vault not configured'
+        # 削除済みユーザーの作業領域と平文鍵を作り直していない
+        assert not data_dir.exists()
+
+
+class TestTrashEntryNaming:
+    def test_rejects_a_name_containing_the_separator(self, vault_env, user):
+        """区切り文字を含む名前は退避できないことを確認する。
+
+        そのまま使うと名前を分解できず、持ち主も退避時刻も読めない退避物に
+        なって cron の掃除から漏れる。
+        """
+        source = Path(settings.VAULT_DATA_DIR) / str(user.id) / f'we{TRASH_NAME_SEPARATOR}ird'
+        source.mkdir(parents=True)
+
+        with pytest.raises(VaultError, match='__'):
+            stage_for_removal(source, user_id=user.id)
+
+        assert source.exists()
+
+
+class TestStaleSweepDoesNotCreateLockFiles:
+    def test_leaves_no_new_lock_file_for_an_unknown_owner(self, vault_env, user, other_user):
+        """掃除がロックファイルを増やさないことを確認する。
+
+        ``.locks/`` にファイルを作りながら舐めると、退会済み利用者の分まで
+        残り続ける。
+        """
+        source = Path(settings.VAULT_DATA_DIR) / str(other_user.id) / 'repo'
+        source.mkdir(parents=True)
+        stage_for_removal(source, user_id=other_user.id)
+        locks_dir = Path(settings.VAULT_DATA_DIR) / '.locks'
+
+        removed = sweep_stale_trash(timedelta(hours=24), now=timezone.now() + timedelta(days=2))
+
+        assert removed == 1
+        assert not locks_dir.exists() or list(locks_dir.iterdir()) == []
+
+    def test_still_skips_an_owner_holding_the_lock(self, vault_env, user):
+        """ロックを握っている利用者の分は飛ばすことを確認する。"""
+        source = Path(settings.VAULT_DATA_DIR) / str(user.id) / 'repo'
+        source.mkdir(parents=True)
+        staged = stage_for_removal(source, user_id=user.id)
+
+        with user_lock_by_id(user.id):
+            removed = sweep_stale_trash(
+                timedelta(hours=24), now=timezone.now() + timedelta(days=2)
+            )
+
+        assert removed == 0
+        assert staged.exists()
 
 
 class TestVaultLockFilePermissions:
@@ -1420,12 +1581,12 @@ class TestVaultWorkspaceCleanupOnUserDeletion:
         VaultService(vault_config)._prepare_ssh_command()
         data_dir = vault_config.data_dir
 
-        assert purge_vault_workspace(user) is True
+        assert purge_vault_workspace(user)[0] is True
         assert not data_dir.exists()
 
     def test_purge_helper_is_a_no_op_without_config(self, user, vault_env):
         """設定の無いユーザーでは何もしないことを確認する。"""
-        assert purge_vault_workspace(user) is False
+        assert purge_vault_workspace(user)[0] is False
 
 
 class TestBlobUrlTemplateSafety:

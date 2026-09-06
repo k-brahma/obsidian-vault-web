@@ -65,6 +65,7 @@ from .services import (
     get_vault_config,
     get_vault_service,
     reset_data,
+    restore_staged,
     user_lock,
 )
 from .throttling import SettingsRateThrottle
@@ -204,6 +205,10 @@ def sync_vault(request):
         raise HttpError(400, str(exc)) from None
     except VaultGitError as exc:
         logger.warning('sync failed: %s', exc)
+        raise HttpError(502, 'failed to synchronize with the remote repository') from None
+    except VaultError as exc:
+        # .trash が symlink など、作業領域そのものの異常
+        logger.error('sync failed on the vault workspace: %s', exc)
         raise HttpError(502, 'failed to synchronize with the remote repository') from None
 
 
@@ -356,6 +361,10 @@ def capture_note(request, payload: CaptureInSchema):
         raise HttpError(502, 'the note was committed locally but could not be pushed') from None
     except VaultGitError as exc:
         logger.warning('capture failed: %s', exc)
+        raise HttpError(502, 'failed to write the note to the repository') from None
+    except VaultError as exc:
+        # .trash が symlink など、作業領域そのものの異常
+        logger.error('capture failed on the vault workspace: %s', exc)
         raise HttpError(502, 'failed to write the note to the repository') from None
 
     return Status(201, result)
@@ -663,7 +672,7 @@ def delete_config(request):
             if config is not None:
                 # 502 に落とすのは退避の失敗だけに絞る
                 try:
-                    reset_data(config)
+                    moved = reset_data(config)['moved']
                 except VaultError as exc:
                     logger.error('failed to remove the vault workspace on delete: %s', exc)
                     raise HttpError(502, WORKSPACE_REMOVAL_FAILED_DETAIL) from None
@@ -674,6 +683,9 @@ def delete_config(request):
                 # 実際に消えたかを確かめ、残っていればロールバックする。
                 if data_dir.exists():
                     logger.error('the vault workspace is still present after delete')
+                    # DB を戻すので、退避済みの分も元の場所へ戻す（戻さないと
+                    # 「行は残っているのに clone だけ .trash にある」になる）
+                    restore_staged(moved)
                     raise HttpError(502, WORKSPACE_REMOVAL_FAILED_DETAIL)
     except VaultBusyError:
         raise HttpError(409, BUSY_DETAIL) from None
@@ -731,6 +743,10 @@ def test_config(request):
     失敗しても 200 で ``ok: false`` を返す（``message`` は定型文のみ）。
     ``repo_url`` か鍵が無い場合だけ 400。鍵ファイルを書き出すのでユーザーの
     ロックの内側で行う（同期中は 409）。
+
+    **ロック取得後に設定を読み直す。** ロック待ちの間に ``DELETE /config/`` が
+    通っていると、古い config のまま作業領域を作り直して、消したはずの平文
+    Deploy Key を ``.trash`` の外へ復活させてしまう。
     """
     config = get_vault_config(request.auth)
     if config is None or not config.repo_url:
@@ -738,10 +754,17 @@ def test_config(request):
     if not config.has_deploy_key:
         raise HttpError(400, 'deploy key is not configured')
 
+    service = VaultService(config)
     try:
         with user_lock(request.auth):
-            return Status(200, VaultService(config).test_connection())
+            service.reload_config()
+            if not service.config.has_deploy_key:
+                raise HttpError(400, 'deploy key is not configured')
+            return Status(200, service.test_connection())
     except VaultBusyError:
         raise HttpError(409, BUSY_DETAIL) from None
+    except VaultNotConfiguredError:
+        # ロック待ちの間に設定が消えた
+        raise HttpError(409, NOT_CONFIGURED_DETAIL) from None
     except VaultConfigError as exc:
         raise HttpError(400, str(exc)) from None

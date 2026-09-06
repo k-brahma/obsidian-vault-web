@@ -15,6 +15,7 @@ API・indexer・管理コマンドはすべてこのクラス経由でファイ�
 """
 
 import base64
+import contextlib
 import errno
 import fcntl
 import hashlib
@@ -217,10 +218,6 @@ def _write_private_key(key_path: Path, content: str) -> None:
     既存が symlink や非通常ファイルなら（別の場所へ書かせる細工なので）消してから
     作り直す。``O_NOFOLLOW`` で競合時も辿らない。
     """
-    # 前回の中断で残った一時ファイル（秘密鍵の中身が入っている）を先に片付ける
-    for leftover in key_path.parent.glob(f'.{key_path.name}.*'):
-        leftover.unlink(missing_ok=True)
-
     try:
         info = key_path.lstat()
     except FileNotFoundError:
@@ -237,6 +234,12 @@ def _write_private_key(key_path: Path, content: str) -> None:
                 return
         except OSError:
             pass
+
+    # 前回の中断で残った一時ファイル（秘密鍵の中身が入っている）を片付ける。
+    # **内容一致の早期 return より後**に置くのが肝で、先に掃除すると並走する
+    # 別リクエストが書いている最中の一時ファイルを消して 500 にしてしまう。
+    for leftover in key_path.parent.glob(f'.{key_path.name}.*'):
+        leftover.unlink(missing_ok=True)
 
     # 固定名の一時ファイルは、並行する 2 本が同じ名前を掴んで潰し合う。
     # mkstemp なら名前の生成と排他生成が一体で、0600 で作られる。
@@ -298,7 +301,13 @@ def _trash_entry_name(user_id, name: str, *, now) -> str:
     区切りに ``__`` を使うのは、``user_id``（UUID）にもディレクトリ名にも
     ``-`` が含まれるため。``__`` なら :func:`parse_trash_entry` で確実に
     分解できる。
+
+    :raises VaultError: 構成要素に区切り文字が混ざっている場合（そのまま
+        使うと名前を分解できず、持ち主も退避時刻も読めない退避物になる）。
     """
+    for part in (str(user_id), name):
+        if TRASH_NAME_SEPARATOR in part:
+            raise VaultError(f'cannot stage "{name}": the name must not contain "__"')
     stamp = now.strftime(TRASH_STAMP_FORMAT)
     return TRASH_NAME_SEPARATOR.join(
         [str(user_id), name, stamp, uuid.uuid4().hex[:8]]
@@ -385,7 +394,8 @@ def purge_staged(paths) -> None:
     """``.trash`` に退避したものを実際に消す（``on_commit`` から呼ぶ）。
 
     ここでの失敗は commit 済みの DB を巻き戻せないので例外にしない。消し残しは
-    ``.trash`` に残り、:func:`sweep_trash` が後から回収する。
+    ``.trash`` に残り、:func:`sweep_user_trash`（同期のたび）と
+    :func:`sweep_stale_trash`（cron）が後から回収する。
     """
     for path in paths:
         if path is not None:
@@ -472,7 +482,10 @@ def sweep_stale_trash(max_age: timedelta = TRASH_RETENTION, *, now=None) -> int:
             continue
 
         try:
-            with user_lock_by_id(owner):
+            with existing_user_lock(owner) as acquired:
+                # ロックファイルが無い ＝ その利用者は今なにもしていない
+                # （退会済みなら二度と現れない）。掃除して構わない。
+                del acquired
                 if _remove_path(entry):
                     removed += 1
         except VaultBusyError:
@@ -507,7 +520,9 @@ def reset_data(config: VaultConfig) -> dict:
     消すと sync / capture との直列化が崩れて作業ツリーを実行中に消しかねない。
     呼び出し側は必ず :func:`user_lock` の内側でこの関数を使うこと。
 
-    :return: ``{'notes': int, 'sync_states': int}``（削除件数）。
+    :return: ``{'notes': int, 'sync_states': int, 'moved': [(元の場所, 退避先)]}``。
+        ``moved`` は、**呼び出し側がこのあと DB をロールバックする場合に**
+        :func:`restore_staged` へ渡して作業領域を元に戻すためのもの。
     :raises VaultError: いずれかのディレクトリを退避できなかった場合。
     """
     # data_dir 本体も最後に退避する。clone / ssh を抜いた残り（known_hosts など）
@@ -520,7 +535,7 @@ def reset_data(config: VaultConfig) -> dict:
             if staged is not None:
                 moved.append((directory, staged))
     except VaultError:
-        _restore_staged(moved)
+        restore_staged(moved)
         raise
 
     staged_paths = [staged for _original, staged in moved]
@@ -528,20 +543,31 @@ def reset_data(config: VaultConfig) -> dict:
 
     _, per_model = Note.objects.filter(user=config.user).delete()
     sync_deleted, _ = SyncState.objects.filter(user=config.user).delete()
-    return {'notes': per_model.get('vault.Note', 0), 'sync_states': sync_deleted}
+    return {
+        'notes': per_model.get('vault.Note', 0),
+        'sync_states': sync_deleted,
+        'moved': moved,
+    }
 
 
-def _restore_staged(moved: list[tuple[Path, Path]]) -> None:
-    """退避を巻き戻す（``reset_data`` を all-or-nothing にするため）。
+def restore_staged(moved: list[tuple[Path, Path]]) -> None:
+    """退避を巻き戻す。
+
+    2 つの場面で使う:
+
+    - :func:`reset_data` の途中失敗（all-or-nothing にする）
+    - **退避に成功したあとで呼び出し側が DB をロールバックする場合。**
+      ``on_commit`` の実削除は走らないが、退避そのものは効いたままなので、
+      戻さないと「行は残っているのに clone だけ ``.trash`` にある」になる。
 
     戻せなかった分は ``.trash`` に残るのでログに出す。ここで例外を重ねると
     本来の失敗理由が隠れるため、送出はしない。
     """
     for original, staged in reversed(moved):
         try:
-            original.parent.mkdir(parents=True, exist_ok=True)
+            ensure_private_dir(original.parent)
             os.rename(staged, original)
-        except OSError:
+        except (OSError, VaultError):
             logger.error(
                 'failed to restore a staged vault directory: %s -> %s',
                 staged,
@@ -631,12 +657,17 @@ class VaultService:
         )
         return self._ssh_command
 
-    def _git_env(self, *, for_commit: bool = False) -> dict:
+    def _git_env(self, *, for_commit: bool = False, remote: bool = False) -> dict:
         """git サブプロセスに渡す環境変数を作る。
 
         ``safe.directory`` を環境変数経由で ``*`` にするのは、コンテナ内の
         volume 所有者が実行ユーザーと異なるときに git が作業ツリーを拒否する
         のを避けるため（``.gitconfig`` を書かずに済ませる）。
+
+        :param remote: リモートに接続する操作か。**真のときだけ** Deploy Key を
+            ディスクへ書き出す。``git log`` のようなローカル操作でも書き出すと、
+            ロック外で走る読み出し（``GET /notes/`` など）が、削除済みユーザーの
+            作業領域と平文鍵を作り直してしまう。
         """
         env = os.environ.copy()
         env['GIT_TERMINAL_PROMPT'] = '0'
@@ -644,9 +675,10 @@ class VaultService:
         env['GIT_CONFIG_KEY_0'] = 'safe.directory'
         env['GIT_CONFIG_VALUE_0'] = '*'
 
-        ssh_command = self._prepare_ssh_command()
-        if ssh_command:
-            env['GIT_SSH_COMMAND'] = ssh_command
+        if remote:
+            ssh_command = self._prepare_ssh_command()
+            if ssh_command:
+                env['GIT_SSH_COMMAND'] = ssh_command
 
         if for_commit:
             env['GIT_AUTHOR_NAME'] = self.author_name
@@ -655,16 +687,27 @@ class VaultService:
             env['GIT_COMMITTER_EMAIL'] = self.author_email
         return env
 
-    def _run_git(self, args: list[str], *, for_commit: bool = False, check: bool = True, cwd=None):
+    def _run_git(
+        self,
+        args: list[str],
+        *,
+        for_commit: bool = False,
+        check: bool = True,
+        cwd=None,
+        remote: bool = False,
+    ):
         """git を 1 回実行する。``check`` が真で失敗したら :class:`VaultGitError`。
 
         ``ext::`` などの危険なプロトコルは :data:`~vault.validators.GIT_COMMAND`
         の ``-c`` で塞いである。
+
+        :param remote: fetch / pull / push / clone のようにリモートへ出る操作か。
+            Deploy Key を書き出すのはこのときだけ。
         """
         result = subprocess.run(
             [*GIT_COMMAND, *args],
             cwd=str(cwd or self.clone_dir),
-            env=self._git_env(for_commit=for_commit),
+            env=self._git_env(for_commit=for_commit, remote=remote),
             capture_output=True,
             text=True,
             timeout=GIT_TIMEOUT,
@@ -703,7 +746,7 @@ class VaultService:
             result = subprocess.run(
                 [*GIT_COMMAND, 'ls-remote', '--heads', '--', self.repo_url],
                 cwd=str(self.work_root),
-                env=self._git_env(),
+                env=self._git_env(remote=True),
                 capture_output=True,
                 text=True,
                 timeout=LS_REMOTE_TIMEOUT,
@@ -759,6 +802,7 @@ class VaultService:
                 str(self.clone_dir),
             ],
             cwd=self.clone_dir.parent,
+            remote=True,
         )
         return True
 
@@ -795,12 +839,12 @@ class VaultService:
         :return: ``{'before': sha, 'after': sha, 'pulled': bool}``
         """
         before, _ = self.head_info()
-        self._run_git(['fetch', 'origin', self.branch])
+        self._run_git(['fetch', 'origin', self.branch], remote=True)
 
         merge = self._run_git(['merge', '--ff-only', f'origin/{self.branch}'], check=False)
         if merge.returncode != 0:
             logger.info('fast-forward not possible; falling back to rebase')
-            self._run_git(['pull', '--rebase', 'origin', self.branch])
+            self._run_git(['pull', '--rebase', 'origin', self.branch], remote=True)
 
         after, _ = self.head_info()
         return {'before': before, 'after': after, 'pulled': before != after}
@@ -815,7 +859,7 @@ class VaultService:
         """
         if not self._local_ahead():
             return False
-        result = self._run_git(['push', 'origin', self.branch], check=False)
+        result = self._run_git(['push', 'origin', self.branch], check=False, remote=True)
         if result.returncode != 0:
             logger.warning('deferred push failed (rc=%s)', result.returncode)
             return False
@@ -1238,11 +1282,13 @@ class VaultService:
         )
         commit_sha, _ = self.head_info()
 
-        rebase = self._run_git(['pull', '--rebase', 'origin', self.branch], check=False)
+        rebase = self._run_git(
+            ['pull', '--rebase', 'origin', self.branch], check=False, remote=True
+        )
         if rebase.returncode != 0:
             logger.warning('pull --rebase before push failed (rc=%s)', rebase.returncode)
 
-        push = self._run_git(['push', 'origin', self.branch], check=False)
+        push = self._run_git(['push', 'origin', self.branch], check=False, remote=True)
         if push.returncode != 0:
             logger.warning('push failed after commit; commit is kept for retry')
             raise VaultPushError('failed to push the new note to the remote repository')
@@ -1306,9 +1352,46 @@ def user_lock_by_id(user_id):
 
     :raises VaultBusyError: 別の sync / capture / 設定変更が実行中の場合。
     """
-    return _VaultLock(
-        Path(settings.VAULT_DATA_DIR) / LOCK_DIR_NAME / f'{user_id}.lock'
-    )
+    return _VaultLock(user_lock_path(user_id))
+
+
+def user_lock_path(user_id) -> Path:
+    """``<VAULT_DATA_DIR>/.locks/<user.id>.lock``。ID だけから決まる。"""
+    return Path(settings.VAULT_DATA_DIR) / LOCK_DIR_NAME / f'{user_id}.lock'
+
+
+@contextlib.contextmanager
+def existing_user_lock(user_id):
+    """ロックファイルが**既にある**ときだけ排他を取る。
+
+    cron の掃除（:func:`sweep_stale_trash`）が使う入口。``user_lock_by_id`` は
+    ロックファイルを作ってしまうので、退避物の持ち主を舐めるたびに ``.locks/``
+    が増えていく（退会済みの利用者の分まで残る）。ここでは ``O_CREAT`` を
+    付けずに開き、無ければ「その利用者は何もしていない」とみなす。
+
+    :return: ロックを実際に取れたら ``True``、ファイルが無ければ ``False``。
+    :raises VaultBusyError: 他の処理がロックを握っている場合。
+    """
+    try:
+        fd = os.open(user_lock_path(user_id), os.O_WRONLY | O_NOFOLLOW)
+    except FileNotFoundError:
+        yield False
+        return
+    except OSError as exc:
+        raise VaultBusyError('the vault lock could not be opened') from exc
+
+    handle = os.fdopen(fd, 'w')
+    try:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        handle.close()
+        raise VaultBusyError('sync already running') from exc
+
+    try:
+        yield True
+    finally:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
 
 
 def user_lock(user):

@@ -14,6 +14,7 @@ from vault import api as vault_api
 from vault.indexer import full_reindex
 from vault.models import ChatMessage, ChatThread, Note
 from vault.services import VaultBusyError, VaultPushError
+from vault.tests.conftest import unique_email
 
 
 @pytest.fixture
@@ -383,7 +384,7 @@ class TestVaultApiCaptureNote:
 class TestVaultApiListThreads:
     def test_returns_only_own_threads_newest_first(self, client, auth_headers, user, vault_config):
         """自分のスレッドだけを更新の新しい順で返すことを確認する。"""
-        other = get_user_model().objects.create_user(email='other@example.com', password='x')
+        other = get_user_model().objects.create_user(email=unique_email('other0'), password='x')
         ChatThread.objects.create(user=other, title='他人のスレッド')
         old = ChatThread.objects.create(user=user, title='古い')
         new = ChatThread.objects.create(user=user, title='新しい')
@@ -440,7 +441,7 @@ class TestVaultApiGetThread:
 
     def test_returns_404_for_another_users_thread(self, client, auth_headers, vault_config):
         """他人のスレッドは 404 になることを確認する。"""
-        other = get_user_model().objects.create_user(email='other2@example.com', password='x')
+        other = get_user_model().objects.create_user(email=unique_email('other2'), password='x')
         thread = ChatThread.objects.create(user=other, title='他人')
 
         response = client.get(f'/api/vault/chat/threads/{thread.id}/', **auth_headers)
@@ -460,7 +461,7 @@ class TestVaultApiDeleteThread:
 
     def test_returns_404_for_another_users_thread(self, client, auth_headers, vault_config):
         """他人のスレッドは削除できず 404 になることを確認する。"""
-        other = get_user_model().objects.create_user(email='other3@example.com', password='x')
+        other = get_user_model().objects.create_user(email=unique_email('other3'), password='x')
         thread = ChatThread.objects.create(user=other, title='他人')
 
         response = client.delete(f'/api/vault/chat/threads/{thread.id}/', **auth_headers)
@@ -590,7 +591,7 @@ class TestVaultApiSendChatMessage:
 
     def test_returns_404_for_another_users_thread(self, client, auth_headers, indexed_vault, db):
         """他人のスレッドには送信できないことを確認する。"""
-        other = get_user_model().objects.create_user(email='other4@example.com', password='x')
+        other = get_user_model().objects.create_user(email=unique_email('other4'), password='x')
         thread = ChatThread.objects.create(user=other, title='他人')
 
         response = client.post(

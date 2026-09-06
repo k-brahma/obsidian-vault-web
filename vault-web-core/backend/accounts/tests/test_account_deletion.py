@@ -470,6 +470,31 @@ class TestAccountDeletionVaultWorkspace:
 
         assert lock_path.exists()
 
+
+    def test_restores_the_workspace_when_the_delete_fails(
+        self, scheduled_user_with_workspace, monkeypatch
+    ):
+        """ユーザー削除が失敗したら、退避した作業領域を元に戻すことを確認する。
+
+        退避（``os.rename``）は DB のロールバックでは戻らない。戻さないと
+        「アカウントは残っているのに clone だけ ``.trash`` にある」状態になる。
+        """
+        user, config, now = scheduled_user_with_workspace
+        key_path = config.data_dir / 'ssh' / 'id_key'
+        assert key_path.is_file()
+
+        def _boom(self, *args, **kwargs):
+            raise RuntimeError('delete failed')
+
+        monkeypatch.setattr(User, 'delete', _boom)
+
+        summary = perform_due_account_deletions(now=now)
+
+        assert summary['failed'] == 1
+        assert User.objects.filter(id=user.id).exists()
+        assert key_path.is_file()
+        assert staged_paths_for_user(user.id) == []
+
     def test_works_without_a_vault_config_row(
         self, db, settings, tmp_path, django_capture_on_commit_callbacks
     ):
@@ -498,7 +523,7 @@ class TestAccountDeletionVaultWorkspace:
         settings.VAULT_DATA_DIR = str(tmp_path / 'vault-data')
         user = _make_scheduled_user('empty-workspace@example.com', timezone.now())
 
-        assert account_deletion.purge_vault_workspace(user) is False
+        assert account_deletion.purge_vault_workspace(user)[0] is False
 
     def test_defers_the_purge_while_the_vault_is_busy(self, scheduled_user_with_workspace):
         """同期 / クイックメモの実行中は purge せず次回に回すことを確認する。"""
@@ -518,7 +543,7 @@ class TestAccountDeletionVaultWorkspace:
         settings.VAULT_DATA_DIR = str(tmp_path / 'vault-data')
         user = _make_scheduled_user('no-vault@example.com', timezone.now())
 
-        assert account_deletion.purge_vault_workspace(user) is False
+        assert account_deletion.purge_vault_workspace(user)[0] is False
 
 
 class TestDeleteStorageFiles:

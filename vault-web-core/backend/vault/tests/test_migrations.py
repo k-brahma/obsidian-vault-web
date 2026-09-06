@@ -15,6 +15,7 @@ from django.db import connection
 from django.db.migrations.executor import MigrationExecutor
 
 from vault.migration_helpers import AmbiguousVaultOwnerError
+from vault.tests.conftest import unique_email
 from vault.validators import DEFAULT_GIT_AUTHOR_EMAIL
 
 LATEST = ('vault', '0004_fix_legacy_git_author_email')
@@ -87,7 +88,7 @@ class TestMultitenantMigration:
     ):
         """利用者が 1 人なら Note / NoteChunk / embedding がそのまま残ることを確認する。"""
         owner = django_user_model.objects.create_user(
-            email='legacy-owner@example.com', password='x'
+            email=unique_email('legacy-owner'), password='x'
         )
         _seed_legacy_rows(at_legacy_schema, notes=3)
 
@@ -110,8 +111,8 @@ class TestMultitenantMigration:
         self, at_legacy_schema, django_user_model
     ):
         """利用者が複数なら索引を消さずに migration が止まることを確認する。"""
-        first = django_user_model.objects.create_user(email='a@example.com', password='x')
-        second = django_user_model.objects.create_user(email='b@example.com', password='x')
+        first = django_user_model.objects.create_user(email=unique_email('a'), password='x')
+        second = django_user_model.objects.create_user(email=unique_email('b'), password='x')
         _seed_legacy_rows(at_legacy_schema, notes=2)
         note_model = at_legacy_schema.get_model('vault', 'Note')
 
@@ -142,10 +143,10 @@ class TestLegacyGitAuthorEmailMigration:
         """旧既定値の行だけを更新し、利用者が入れた値には触らないことを確認する。"""
         config_model = before_author_fix.get_model('vault', 'VaultConfig')
         legacy_user = django_user_model.objects.create_user(
-            email='legacy-author@example.com', password='x'
+            email=unique_email('legacy-author'), password='x'
         )
         custom_user = django_user_model.objects.create_user(
-            email='custom-author@example.com', password='x'
+            email=unique_email('custom-author'), password='x'
         )
         legacy = config_model.objects.create(
             user_id=legacy_user.id, git_author_email=LEGACY_GIT_AUTHOR_EMAIL

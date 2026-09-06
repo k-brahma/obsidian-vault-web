@@ -16,7 +16,9 @@ import logging
 import secrets
 from datetime import timedelta
 from hashlib import sha256
+from pathlib import Path
 
+from django.conf import settings
 from django.core.files.storage import default_storage
 from django.db import transaction
 from django.utils import timezone
@@ -25,6 +27,7 @@ from vault.services import (
     VaultBusyError,
     VaultError,
     purge_staged,
+    restore_staged,
     stage_workspace_for_removal,
     staged_paths_for_user,
     user_lock_by_id,
@@ -335,22 +338,26 @@ def purge_vault_workspace(user: CustomUser) -> bool:
     呼び出し元は purge を失敗として監査ログに残し、ユーザー行を残したまま次回に
     再試行する。
 
-    :return: 退避すべきディレクトリがあり、実際に退避できたら ``True``。無ければ
-        ``False``（消すものが無かった、の意味）。
+    :return: ``(退避したか, moved)``。``moved`` は ``[(元の場所, 退避先)]`` で、
+        **呼び出し側がこのあと DB をロールバックする場合に**
+        :func:`~vault.services.restore_staged` へ渡して作業領域を元に戻す。
     :raises VaultWorkspacePurgeError: 退避に失敗した場合。
     """
+    data_dir = Path(settings.VAULT_DATA_DIR) / str(user.id)
     try:
-        stage_workspace_for_removal(user.id)
+        staged_now = stage_workspace_for_removal(user.id)
     except (VaultError, OSError) as exc:
         raise VaultWorkspacePurgeError(
             f'failed to remove the vault workspace for account {user.id}'
         ) from exc
 
+    moved = [(data_dir, staged_now)] if staged_now is not None else []
+
     # 過去の削除で ``.trash`` に取り残された分もここで回収する（消し忘れると
     # 持ち主のいない平文 Deploy Key が残り続ける）。
     staged = staged_paths_for_user(user.id)
     if not staged:
-        return False
+        return False, moved
 
     # 実削除は commit 後に回す。ここで消すと、後続の DB 失敗でロールバック
     # したときに作業ツリーだけが戻らない。
@@ -360,7 +367,7 @@ def purge_vault_workspace(user: CustomUser) -> bool:
     # しまい、旧ロックを持ったままの処理と並走できる。残骸として残すほうが
     # 安全で、各操作はロック取得後に設定・ユーザーの存在を確かめ直している。
     transaction.on_commit(lambda: purge_staged(staged))
-    return True
+    return True, moved
 
 
 def delete_storage_files(file_names: list[str]) -> list[str]:
@@ -436,8 +443,14 @@ def _purge_single_account(user_id, now) -> str:
             # vault の clone と平文の Deploy Key は volume 上にあり、行が消えると
             # 持ち主を辿れなくなる。削除前にここで退避しておく（cascade 時の
             # vault.signals と二重だが、どちらが先でも消え残らないようにする）。
-            purge_vault_workspace(user)
-            user.delete()
+            _staged, staged_moves = purge_vault_workspace(user)
+            try:
+                user.delete()
+            except Exception:
+                # DB はロールバックされるが退避（os.rename）は戻らない。
+                # 作業領域を元の場所へ戻してから失敗として扱う。
+                restore_staged(staged_moves)
+                raise
             record_audit(user_id_text, AccountDeletionAuditLog.PURGE_SUCCEEDED)
             transaction.on_commit(
                 lambda: _safe_post_commit_cleanup(user_id_text, file_names)

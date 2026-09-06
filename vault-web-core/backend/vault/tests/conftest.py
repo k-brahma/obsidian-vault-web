@@ -9,6 +9,7 @@ SSH 形式以外を弾く。検証そのものは ``test_multitenancy.py`` で�
 """
 
 import subprocess
+import uuid
 
 import pytest
 from django.contrib.auth import get_user_model
@@ -123,11 +124,21 @@ def vault_env(settings, tmp_path):
     return settings
 
 
+def unique_email(prefix: str) -> str:
+    """テストごとに衝突しないメールアドレスを作る。
+
+    ``django_db(transaction=True)`` のテストはテーブルを truncate するので、
+    固定アドレスだと**実行順によっては**別テストの行と衝突して
+    ``IntegrityError`` になる（単体では通るのに全体実行で落ちる形）。
+    """
+    return f'{prefix}-{uuid.uuid4().hex[:12]}@example.com'
+
+
 @pytest.fixture
 def user(db):
     """テスト用のログインユーザー。"""
     return User.objects.create_user(
-        email='vault-user@example.com',
+        email=unique_email('vault-user'),
         password='testpass123',
         full_name='Vault User',
         email_verified=True,
@@ -138,7 +149,7 @@ def user(db):
 def other_user(db):
     """隔離の検証に使う 2 人目のユーザー。"""
     return User.objects.create_user(
-        email='vault-other@example.com',
+        email=unique_email('vault-other'),
         password='testpass123',
         full_name='Other User',
         email_verified=True,

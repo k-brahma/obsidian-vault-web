@@ -721,7 +721,7 @@ class TestVaultServiceResetData:
 
     def test_is_safe_when_nothing_exists(self, vault_config):
         """clone も索引も無い状態で呼んでも落ちないことを確認する。"""
-        assert reset_data(vault_config) == {'notes': 0, 'sync_states': 0}
+        assert reset_data(vault_config) == {'notes': 0, 'sync_states': 0, 'moved': []}
 
 
 class TestVaultServiceLock:
