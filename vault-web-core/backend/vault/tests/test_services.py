@@ -10,6 +10,7 @@ from vault.services import (
     VaultBusyError,
     VaultPathError,
     VaultPushError,
+    decode_note_bytes,
     get_vault_service,
     reset_vault_service,
 )
@@ -400,3 +401,16 @@ class TestVaultServiceLock:
 
         with service.lock():
             pass
+
+
+class TestDecodeNoteBytes:
+    def test_utf16_with_bom_is_decoded_without_nul(self):
+        text = decode_note_bytes('# 見出し\n本文'.encode('utf-16'))
+        assert text == '# 見出し\n本文'
+        assert '\x00' not in text
+
+    def test_utf8_bom_is_stripped(self):
+        assert decode_note_bytes(b'\xef\xbb\xbf# a') == '# a'
+
+    def test_stray_nul_is_removed(self):
+        assert decode_note_bytes(b'a\x00b') == 'ab'

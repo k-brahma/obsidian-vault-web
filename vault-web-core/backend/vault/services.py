@@ -41,6 +41,22 @@ FILENAME_FORBIDDEN_RE = re.compile(r'[/\\:*?"<>|]')
 MAX_FILENAME_ATTEMPTS = 100
 
 
+def decode_note_bytes(data: bytes) -> str:
+    """ノートのバイト列をテキストにする。
+
+    Obsidian 以外のツールで保存された UTF-16（BOM 付き）のファイルが混ざることが
+    あり、UTF-8 として読むと NUL が混入して PostgreSQL に保存できない。BOM で
+    エンコーディングを判定し、残った NUL は落とす。
+    """
+    if data.startswith((b'\xff\xfe', b'\xfe\xff')):
+        text = data.decode('utf-16', errors='replace')
+    elif data.startswith(b'\xef\xbb\xbf'):
+        text = data[3:].decode('utf-8', errors='replace')
+    else:
+        text = data.decode('utf-8', errors='replace')
+    return text.replace('\x00', '')
+
+
 class VaultError(Exception):
     """vault 操作の基底例外。"""
 
@@ -406,7 +422,7 @@ class VaultService:
         if not full.is_file():
             raise FileNotFoundError(path)
 
-        content = full.read_text(encoding='utf-8', errors='replace')
+        content = decode_note_bytes(full.read_bytes())
         try:
             post = frontmatter.loads(content)
             meta = dict(post.metadata) if isinstance(post.metadata, dict) else {}
