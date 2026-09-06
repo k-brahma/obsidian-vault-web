@@ -482,6 +482,38 @@ class TestVaultServicePrepareSshCommand:
         assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
         assert stat.S_IMODE(vault_config.ssh_dir.stat().st_mode) == 0o700
 
+    def test_tightens_the_mode_of_a_pre_existing_loose_file(self, vault_config):
+        """既存が 0644 でも、更新後は 0600 になることを確認する。
+
+        既存ファイルを ``O_TRUNC`` で開き直すとモードは 0644 のままなので、
+        後から ``chmod`` するまでの間に読まれうる。新しい一時ファイルへ書いて
+        ``os.replace`` で差し替えることでその窓を作らない。
+        """
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        vault_config.ssh_dir.mkdir(parents=True, exist_ok=True)
+        key_path = vault_config.ssh_dir / 'id_key'
+        key_path.write_text('OLD CONTENT\n', encoding='utf-8')
+        key_path.chmod(0o644)
+        old_inode = key_path.stat().st_ino
+
+        VaultService(vault_config)._prepare_ssh_command()
+
+        assert stat.S_IMODE(key_path.stat().st_mode) == 0o600
+        assert 'BEGIN OPENSSH PRIVATE KEY' in key_path.read_text(encoding='utf-8')
+        # 既存 inode を開き直すのではなく、新しいファイルへ差し替えている
+        assert key_path.stat().st_ino != old_inode
+
+    def test_leaves_no_temporary_file_behind(self, vault_config):
+        """差し替え用の一時ファイルを残さないことを確認する。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+
+        VaultService(vault_config)._prepare_ssh_command()
+
+        leftovers = [p.name for p in vault_config.ssh_dir.iterdir() if p.name.endswith('.tmp')]
+        assert leftovers == []
+
     def test_replaces_a_symlinked_key_path(self, vault_config, tmp_path):
         """鍵の置き場が symlink に差し替えられていても実体を書き換えないことを確認する。"""
         generate_deploy_key(vault_config)

@@ -19,8 +19,12 @@ from django.core.management.base import BaseCommand, CommandError
 from vault.models import VaultConfig
 from vault.services import ssh_fingerprint
 from vault.validators import (
+    DEFAULT_GIT_AUTHOR_EMAIL,
+    DEFAULT_GIT_AUTHOR_NAME,
     VaultConfigError,
     validate_branch,
+    validate_git_author_email,
+    validate_git_author_name,
     validate_inbox_dir,
     validate_repo_url,
 )
@@ -33,8 +37,8 @@ class Command(BaseCommand):
         parser.add_argument('--user', required=True, help='対象ユーザーのメールアドレス')
         parser.add_argument('--repo-url', required=True, help='clone 元（SSH 形式）')
         parser.add_argument('--branch', default='main')
-        parser.add_argument('--author-name', default='vault-web')
-        parser.add_argument('--author-email', default='vault-web@localhost')
+        parser.add_argument('--author-name', default=DEFAULT_GIT_AUTHOR_NAME)
+        parser.add_argument('--author-email', default=DEFAULT_GIT_AUTHOR_EMAIL)
         parser.add_argument('--inbox-dir', default='00_Inbox')
         parser.add_argument(
             '--deploy-key-file',
@@ -53,6 +57,8 @@ class Command(BaseCommand):
         try:
             repo_url = validate_repo_url(options['repo_url'])
             branch = validate_branch(options['branch'])
+            author_name = validate_git_author_name(options['author_name'])
+            author_email = validate_git_author_email(options['author_email'])
             inbox_dir = validate_inbox_dir(options['inbox_dir'])
         except VaultConfigError as exc:
             raise CommandError(str(exc)) from exc
@@ -60,8 +66,8 @@ class Command(BaseCommand):
         config, _ = VaultConfig.objects.get_or_create(user=user)
         config.repo_url = repo_url
         config.branch = branch
-        config.git_author_name = options['author_name']
-        config.git_author_email = options['author_email']
+        config.git_author_name = author_name
+        config.git_author_email = author_email
         config.inbox_dir = inbox_dir
 
         if options['deploy_key_file']:

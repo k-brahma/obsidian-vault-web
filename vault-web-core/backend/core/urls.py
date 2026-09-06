@@ -7,10 +7,18 @@ from django.conf.urls.static import static
 from django.http import JsonResponse
 from django.urls import path
 from ninja import NinjaAPI
+from ninja.errors import Throttled
 
 from accounts.api.api import router as accounts_router
 from accounts.api.mfa_api import router as mfa_router
 from vault.api import router as vault_router
+
+#: レート制限に掛かったときの定型メッセージ。
+#:
+#: ninja の既定は "Too many requests." のような英文で、待ち時間まで載る。
+#: frontend はエラーを ``detail`` の文字列で分岐・表示するため、他のエラーと
+#: 同じ形の短い定型文にそろえる（表示の日本語化は frontend 側の責務）。
+THROTTLED_DETAIL = 'too many requests'
 
 
 def get_api_schema_urls():
@@ -27,6 +35,12 @@ api = NinjaAPI(
     description='API for VaultWeb - Obsidian vault browser, quick capture and AI concierge',
     **get_api_schema_urls(),
 )
+
+
+@api.exception_handler(Throttled)
+def throttled_handler(request, exc):
+    """429 の本文を ``{"detail": "too many requests"}`` にそろえる。"""
+    return api.create_response(request, {'detail': THROTTLED_DETAIL}, status=429)
 
 
 def health_check(request):

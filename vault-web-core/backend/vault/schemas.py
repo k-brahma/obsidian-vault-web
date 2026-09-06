@@ -7,6 +7,9 @@ from ninja import Field, Schema
 #: capture のタイトル上限（``vault.services.MAX_CAPTURE_TITLE_CHARS`` と揃える）。
 MAX_CAPTURE_TITLE_CHARS = 100
 
+#: capture の本文上限。1 ノートが際限なく大きくなるのを防ぐ。
+MAX_CAPTURE_BODY_CHARS = 100_000
+
 
 class ErrorSchema(Schema):
     """既存 accounts と同じエラー形式。"""
@@ -101,11 +104,12 @@ class CaptureInSchema(Schema):
     """クイックメモの入力。
 
     ``title`` はそのままファイル名になるため上限を設ける。サービス層でも
-    ``title too long``（400）として二重に止める。
+    ``title too long``（400）として二重に止める。``body`` にも上限を置く
+    （1 ノートが際限なく大きいと commit・インデックス・embedding が詰まる）。
     """
 
     title: str = Field('', max_length=MAX_CAPTURE_TITLE_CHARS)
-    body: str = ''
+    body: str = Field('', max_length=MAX_CAPTURE_BODY_CHARS)
 
 
 class CaptureResultSchema(Schema):
@@ -194,8 +198,10 @@ class VaultConfigInSchema(Schema):
 
     repo_url: str
     branch: str = 'main'
-    git_author_name: str = 'vault-web'
-    git_author_email: str = 'vault-web@localhost'
+    # author 項目は「省略されたら既存値を維持する」ため None を既定にする
+    # （既定値を送られたのか省略されたのかを区別する必要がある）。
+    git_author_name: str | None = None
+    git_author_email: str | None = None
     inbox_dir: str = '00_Inbox'
     index_exclude_dirs: list[str] | None = None
     github_blob_url: str = ''

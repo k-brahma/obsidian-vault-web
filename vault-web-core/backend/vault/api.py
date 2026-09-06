@@ -12,14 +12,12 @@
 import json
 import logging
 
-from django.conf import settings
 from django.db import transaction
 from django.db.models import Count, Q
 from django.http import StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from ninja import Router, Status
 from ninja.errors import HttpError
-from ninja.throttling import AuthRateThrottle
 
 from accounts.auth import AuthBearer
 
@@ -68,8 +66,12 @@ from .services import (
     reset_data,
     user_lock,
 )
+from .throttling import SettingsRateThrottle
 from .validators import (
+    DEFAULT_GIT_AUTHOR_EMAIL,
+    DEFAULT_GIT_AUTHOR_NAME,
     VaultConfigError,
+    default_github_blob_url,
     default_index_exclude_dirs,
     validate_branch,
     validate_exclude_dirs,
@@ -97,14 +99,31 @@ NOT_CONFIGURED_DETAIL = 'vault not configured'
 #: ロック競合時の定型メッセージ（sync / capture / 設定変更で共通）。
 BUSY_DETAIL = 'sync already running'
 
-# 外部へ出ていく設定操作（鍵生成・接続テスト）のレート制限。ユーザー単位で数え、
-# 空文字なら無効（PROD 以外の既定）。鍵生成の連打と、ls-remote を使った到達性の
-# 総当たりを抑えるのが目的。
-vault_config_throttle = (
-    [AuthRateThrottle(settings.THROTTLE_VAULT_CONFIG_RATE)]
-    if settings.THROTTLE_VAULT_CONFIG_RATE
-    else []
-)
+# レート制限。いずれもユーザー単位で数え、設定が空文字なら無効（PROD 以外の既定）。
+# scope を分けているのは、既定の AuthRateThrottle が用途に関わらず同じカウンタを
+# 共有してしまうため。
+vault_config_throttle = [SettingsRateThrottle('THROTTLE_VAULT_CONFIG_RATE', 'vault_config')]
+vault_sync_throttle = [SettingsRateThrottle('THROTTLE_VAULT_SYNC_RATE', 'vault_sync')]
+vault_chat_throttle = [SettingsRateThrottle('THROTTLE_VAULT_CHAT_RATE', 'vault_chat')]
+
+
+def resolve_author_field(sent, existing, default, validator):
+    """PUT の author 項目を決める（送られた値 → 既存値 → 既定値の順）。
+
+    項目を省略した更新で既存値を壊さないための解決順。既存値が現在の検証を
+    通らない場合（古い既定 ``vault-web@localhost`` が残っているなど）は、保存を
+    400 で止めずに既定値へ置き換える。
+
+    :raises VaultConfigError: **送られた**値が不正な場合（そこは黙って直さない）。
+    """
+    if sent is not None:
+        return validator(sent)
+    if existing:
+        try:
+            return validator(existing)
+        except VaultConfigError:
+            logger.info('replacing an invalid stored author field with the default')
+    return validator(default)
 
 
 def require_service(request) -> VaultService:
@@ -118,6 +137,9 @@ def require_service(request) -> VaultService:
         return get_vault_service(request.auth)
     except VaultNotConfiguredError:
         raise HttpError(409, NOT_CONFIGURED_DETAIL) from None
+    except VaultConfigError as exc:
+        # 保存済みの repo_url が今の allowlist を通らない（設定を締めた後など）
+        raise HttpError(400, str(exc)) from None
 
 
 # ---------------------------------------------------------------------------
@@ -158,7 +180,11 @@ def github_repo_url(service: VaultService) -> str:
     return service.github_url('').split('/blob/')[0]
 
 
-@router.post('/sync/', response={200: SyncResultSchema, 409: ErrorSchema, 502: ErrorSchema})
+@router.post(
+    '/sync/',
+    response={200: SyncResultSchema, 409: ErrorSchema, 502: ErrorSchema},
+    throttle=vault_sync_throttle,
+)
 def sync_vault(request):
     """リモートの変更を取り込み、差分だけ再インデックスする。"""
     service = require_service(request)
@@ -373,7 +399,7 @@ def delete_thread(request, thread_id: int):
     return Status(204, None)
 
 
-@router.post('/chat/threads/{int:thread_id}/messages/')
+@router.post('/chat/threads/{int:thread_id}/messages/', throttle=vault_chat_throttle)
 def send_chat_message(request, thread_id: int, payload: ChatSendSchema):
     """質問を送り、vault を根拠にした返信を SSE でストリーミングする。
 
@@ -447,8 +473,8 @@ def serialize_config(config: VaultConfig | None) -> dict:
             'configured': False,
             'repo_url': '',
             'branch': 'main',
-            'git_author_name': 'vault-web',
-            'git_author_email': 'vault-web@localhost',
+            'git_author_name': DEFAULT_GIT_AUTHOR_NAME,
+            'git_author_email': DEFAULT_GIT_AUTHOR_EMAIL,
             'inbox_dir': '00_Inbox',
             'index_exclude_dirs': default_index_exclude_dirs(),
             'github_blob_url': '',
@@ -498,8 +524,6 @@ def put_config(request, payload: VaultConfigInSchema):
     try:
         repo_url = validate_repo_url(payload.repo_url)
         branch = validate_branch(payload.branch)
-        author_name = validate_git_author_name(payload.git_author_name)
-        author_email = validate_git_author_email(payload.git_author_email)
         inbox_dir = validate_inbox_dir(payload.inbox_dir)
         exclude_dirs = validate_exclude_dirs(payload.index_exclude_dirs)
         blob_url = validate_github_blob_url(payload.github_blob_url)
@@ -509,6 +533,23 @@ def put_config(request, payload: VaultConfigInSchema):
     try:
         with user_lock(request.auth), transaction.atomic():
             config = _locked_config(request.auth)
+            blob_url = _drop_echoed_blob_url(blob_url, repo_url, config)
+            try:
+                author_name = resolve_author_field(
+                    payload.git_author_name,
+                    config.git_author_name if config else None,
+                    DEFAULT_GIT_AUTHOR_NAME,
+                    validate_git_author_name,
+                )
+                author_email = resolve_author_field(
+                    payload.git_author_email,
+                    config.git_author_email if config else None,
+                    DEFAULT_GIT_AUTHOR_EMAIL,
+                    validate_git_author_email,
+                )
+            except VaultConfigError as exc:
+                raise HttpError(400, str(exc)) from None
+
             if config is None:
                 config = VaultConfig(user=request.auth)
                 needs_reset = False
@@ -533,6 +574,23 @@ def put_config(request, payload: VaultConfigInSchema):
         raise HttpError(409, BUSY_DETAIL) from None
 
     return Status(200, body)
+
+
+def _drop_echoed_blob_url(blob_url: str, repo_url: str, config: VaultConfig | None) -> str:
+    """``GET`` が返した導出値の送り返しを「明示指定なし」に戻す。
+
+    frontend は ``GET /config/`` の値をフォームに入れてそのまま ``PUT`` する。
+    導出値をそのまま保存してしまうと、**あとで ``repo_url`` を変えても旧リポジトリ
+    へのリンクが固定される**。新旧どちらの ``repo_url`` からの導出値とも一致
+    しない場合だけ、利用者が意図して入れたテンプレートとして扱う。
+    """
+    if not blob_url:
+        return ''
+
+    derived = {default_github_blob_url(repo_url)}
+    if config is not None and config.repo_url:
+        derived.add(default_github_blob_url(config.repo_url))
+    return '' if blob_url in derived else blob_url
 
 
 def _locked_config(user) -> VaultConfig | None:
@@ -599,14 +657,15 @@ def create_deploy_key(request):
 
 @router.post(
     '/config/test/',
-    response={200: ConnectionTestSchema, 400: ErrorSchema},
+    response={200: ConnectionTestSchema, 400: ErrorSchema, 409: ErrorSchema},
     throttle=vault_config_throttle,
 )
 def test_config(request):
     """保存済みの設定と鍵で ``git ls-remote`` を実行して到達確認する。
 
     失敗しても 200 で ``ok: false`` を返す（``message`` は定型文のみ）。
-    ``repo_url`` か鍵が無い場合だけ 400。
+    ``repo_url`` か鍵が無い場合だけ 400。鍵ファイルを書き出すのでユーザーの
+    ロックの内側で行う（同期中は 409）。
     """
     config = get_vault_config(request.auth)
     if config is None or not config.repo_url:
@@ -615,6 +674,9 @@ def test_config(request):
         raise HttpError(400, 'deploy key is not configured')
 
     try:
-        return Status(200, VaultService(config).test_connection())
+        with user_lock(request.auth):
+            return Status(200, VaultService(config).test_connection())
+    except VaultBusyError:
+        raise HttpError(409, BUSY_DETAIL) from None
     except VaultConfigError as exc:
         raise HttpError(400, str(exc)) from None

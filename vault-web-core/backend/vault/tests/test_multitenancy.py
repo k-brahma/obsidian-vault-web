@@ -6,8 +6,12 @@
 """
 
 import json
+import threading
 
 import pytest
+from django.conf import settings
+from django.core.cache import cache
+from django.db import transaction
 from django.test import Client
 
 from accounts.account_deletion import purge_vault_workspace
@@ -15,9 +19,18 @@ from vault import api as vault_api
 from vault.indexer import full_reindex
 from vault.migration_helpers import AmbiguousVaultOwnerError, assign_legacy_rows
 from vault.models import ChatThread, Note, NoteChunk, SyncState, VaultConfig
-from vault.services import VaultService, generate_deploy_key, reset_data
+from vault.services import (
+    VaultBusyError,
+    VaultService,
+    generate_deploy_key,
+    get_vault_service,
+    reset_data,
+    user_lock,
+)
 from vault.tests.conftest import make_bare_repo, make_vault_config
 from vault.validators import (
+    DEFAULT_GIT_AUTHOR_EMAIL,
+    DEFAULT_GIT_AUTHOR_NAME,
     VaultConfigError,
     default_github_blob_url,
     render_blob_url,
@@ -622,13 +635,26 @@ class TestGithubBlobUrl:
 
 class TestVaultConfigModel:
     def test_paths_are_scoped_to_the_user(self, vault_config, settings):
-        """clone / ssh / lock がユーザー ID 配下になることを確認する。"""
+        """clone / ssh がユーザー ID 配下になることを確認する。"""
         base = f'{settings.VAULT_DATA_DIR}'.replace('\\', '/')
         user_dir = f'{base}/{vault_config.user_id}'
 
         assert str(vault_config.clone_dir).replace('\\', '/') == f'{user_dir}/repo'
         assert str(vault_config.ssh_dir).replace('\\', '/') == f'{user_dir}/ssh'
-        assert str(vault_config.lock_path).replace('\\', '/') == f'{user_dir}/vault.lock'
+
+    def test_lock_lives_outside_the_deletable_data_dir(self, vault_config, settings):
+        """ロックが data_dir の外（``.locks/``）にあることを確認する。
+
+        data_dir の中にあると、設定削除で保持中のロックファイルごと消えて
+        排他が破れる（flock は inode に紐づくため、同じパスに新しいファイルを
+        作れば別のロックとして取れてしまう）。
+        """
+        base = f'{settings.VAULT_DATA_DIR}'.replace('\\', '/')
+        lock_path = str(vault_config.lock_path).replace('\\', '/')
+        data_dir = str(vault_config.data_dir).replace('\\', '/')
+
+        assert lock_path == f'{base}/.locks/{vault_config.user_id}.lock'
+        assert not lock_path.startswith(f'{data_dir}/')
 
     def test_effective_blob_url_falls_back_to_derivation(self, user, vault_env):
         """github_blob_url が空なら repo_url から導くことを確認する。"""
@@ -861,6 +887,99 @@ class TestVaultConfigApiLocking:
         assert response.status_code == 200
 
 
+class TestVaultConfigDeleteHoldsTheLock:
+    """``DELETE /config/`` が破壊的な処理の間ロックを握り続けることを確認する。"""
+
+    def test_another_lock_attempt_fails_during_the_delete(
+        self, client, auth_headers, service, vault_config, monkeypatch
+    ):
+        """削除処理の最中は、別経路のロック取得が VaultBusyError になることを確認する。
+
+        ロックファイルが ``data_dir`` の中にあると、削除でファイルごと消えた
+        瞬間に別リクエストが同じパスへ新しい inode を作ってロックを取れてしまう。
+        破壊の最中に別スレッドから実際に取りに行って確かめる。
+        """
+        observed = {}
+        real_reset = vault_api.reset_data
+
+        def _reset_and_probe(config):
+            result = real_reset(config)
+
+            def _probe():
+                try:
+                    with user_lock(config.user):
+                        observed['acquired'] = True
+                except VaultBusyError:
+                    observed['acquired'] = False
+
+            thread = threading.Thread(target=_probe)
+            thread.start()
+            thread.join(timeout=10)
+            return result
+
+        monkeypatch.setattr(vault_api, 'reset_data', _reset_and_probe)
+
+        response = client.delete('/api/vault/config/', **auth_headers)
+
+        assert response.status_code == 204
+        assert observed == {'acquired': False}
+
+    def test_lock_file_is_still_there_afterwards(
+        self, client, auth_headers, service, vault_config
+    ):
+        """削除後もロックファイルが残っていることを確認する。"""
+        lock_path = vault_config.lock_path
+
+        assert client.delete('/api/vault/config/', **auth_headers).status_code == 204
+
+        assert lock_path.exists()
+
+    def test_test_endpoint_is_locked_too(self, client, auth_headers, vault_config):
+        """接続テストもロックの内側で動くことを確認する（鍵を書き出すため）。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+
+        with user_lock(vault_config.user):
+            response = client.post('/api/vault/config/test/', **auth_headers)
+
+        assert response.status_code == 409
+
+
+@pytest.mark.django_db(transaction=True)
+class TestVaultWorkspaceDeletionIsCommitBound:
+    """ロールバックされた削除ではファイルを消さないことを確認する。
+
+    ``pre_delete`` でその場に消すと、外側の transaction が巻き戻ったときに
+    「行は生きているのに clone と鍵だけ消えた」状態になる。
+    """
+
+    def test_rollback_keeps_the_workspace(self, service, vault_config):
+        """atomic 内で削除して巻き戻したら作業領域が残ることを確認する。"""
+        data_dir = vault_config.data_dir
+        assert data_dir.exists()
+
+        class _Rollback(Exception):
+            pass
+
+        with pytest.raises(_Rollback):
+            with transaction.atomic():
+                vault_config.delete()
+                raise _Rollback
+
+        assert VaultConfig.objects.filter(user=vault_config.user).exists()
+        assert data_dir.exists()
+
+    def test_commit_removes_the_workspace(self, service, vault_config):
+        """commit された削除では作業領域が消えることを確認する。"""
+        data_dir = vault_config.data_dir
+
+        with transaction.atomic():
+            vault_config.delete()
+
+        assert not VaultConfig.objects.filter(user=vault_config.user).exists()
+        assert not data_dir.exists()
+
+
 class TestVaultWorkspaceCleanupOnUserDeletion:
     """利用者を消したら平文の鍵と clone も消えることを確認する。
 
@@ -868,28 +987,65 @@ class TestVaultWorkspaceCleanupOnUserDeletion:
     ``<VAULT_DATA_DIR>/<user.id>/`` が誰のものか後から辿れない。
     """
 
-    def test_data_dir_is_removed_when_the_config_is_deleted(self, service, vault_config):
-        """VaultConfig の削除で作業領域ごと消えることを確認する。"""
+    def _with_key(self, vault_config):
+        """鍵を書き出した状態にして data_dir を返す。"""
         generate_deploy_key(vault_config)
         vault_config.save()
         VaultService(vault_config)._prepare_ssh_command()
-        data_dir = vault_config.data_dir
-        assert (data_dir / 'ssh' / 'id_key').is_file()
+        assert (vault_config.data_dir / 'ssh' / 'id_key').is_file()
+        return vault_config.data_dir
 
-        vault_config.delete()
+    def test_data_dir_is_removed_when_the_config_is_deleted(
+        self, service, vault_config, django_capture_on_commit_callbacks
+    ):
+        """VaultConfig の削除が commit されたら作業領域ごと消えることを確認する。"""
+        data_dir = self._with_key(vault_config)
+
+        with django_capture_on_commit_callbacks(execute=True):
+            vault_config.delete()
 
         assert not data_dir.exists()
 
-    def test_data_dir_is_removed_when_the_user_is_deleted(self, service, vault_config, user):
+    def test_data_dir_is_removed_when_the_user_is_deleted(
+        self, service, vault_config, user, django_capture_on_commit_callbacks
+    ):
         """ユーザー削除でも（cascade 経由で）作業領域が消えることを確認する。"""
-        generate_deploy_key(vault_config)
-        vault_config.save()
-        VaultService(vault_config)._prepare_ssh_command()
-        data_dir = vault_config.data_dir
+        data_dir = self._with_key(vault_config)
 
-        user.delete()
+        with django_capture_on_commit_callbacks(execute=True):
+            user.delete()
 
         assert not data_dir.exists()
+
+    def test_deletion_is_deferred_until_commit(
+        self, service, vault_config, django_capture_on_commit_callbacks
+    ):
+        """commit されるまではファイルを消さないことを確認する。"""
+        data_dir = self._with_key(vault_config)
+
+        with django_capture_on_commit_callbacks(execute=False):
+            vault_config.delete()
+            assert data_dir.exists()
+
+        assert data_dir.exists()
+
+    def test_lock_file_survives_the_deletion(
+        self, service, vault_config, django_capture_on_commit_callbacks
+    ):
+        """作業領域を消してもロックファイルは残ることを確認する。
+
+        ロックが道連れになると、保持中でも別リクエストが同じパスに新しい
+        inode を作ってロックを取れてしまう。
+        """
+        lock_path = vault_config.lock_path
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path.touch()
+        self._with_key(vault_config)
+
+        with django_capture_on_commit_callbacks(execute=True):
+            vault_config.delete()
+
+        assert lock_path.exists()
 
     def test_purge_helper_removes_the_workspace(self, service, vault_config, user):
         """アカウント物理削除の経路が作業領域を消すことを確認する。"""
@@ -954,6 +1110,223 @@ class TestBlobUrlTemplateSafety:
         assert '{oops}' in note.json()['github_url']
 
 
+class TestStoredRepoUrlIsRevalidated:
+    """DB に残った値をそのまま git に渡さないことを確認する。
+
+    allowlist は後から狭められるし、DB を直接書き換えられることもある。保存時に
+    通ったかどうかと、いま使ってよいかは別。
+    """
+
+    @pytest.fixture
+    def disallowed_config(self, user, vault_env, bare_repo):
+        """ORM 直接で allowlist 外の repo_url を保存した設定。"""
+        config = make_vault_config(user, str(bare_repo))
+        generate_deploy_key(config)
+        config.repo_url = 'git@evil.example:owner/repo.git'
+        config.save()
+        return config
+
+    def test_get_vault_service_rejects_a_disallowed_url(self, disallowed_config, user):
+        """サービス生成の時点で弾くことを確認する。"""
+        with pytest.raises(VaultConfigError, match='no longer allowed'):
+            get_vault_service(user)
+
+    @pytest.mark.parametrize(
+        'method,path',
+        [
+            ('post', '/api/vault/sync/'),
+            ('post', '/api/vault/capture/'),
+            ('get', '/api/vault/tree/'),
+            ('get', '/api/vault/search/?q=x'),
+        ],
+    )
+    def test_api_returns_400_for_a_disallowed_url(
+        self, client, auth_headers, disallowed_config, method, path
+    ):
+        """git を起動する API が 400 になることを確認する。"""
+        if method == 'post':
+            response = client.post(
+                path, data='{}', content_type='application/json', **auth_headers
+            )
+        else:
+            response = client.get(path, **auth_headers)
+
+        assert response.status_code == 400
+        assert 'no longer allowed' in response.json()['detail']
+
+    def test_connection_test_returns_400_for_a_disallowed_url(
+        self, client, auth_headers, disallowed_config
+    ):
+        """接続テストも 400 になることを確認する（ls-remote を打たせない）。"""
+        response = client.post('/api/vault/config/test/', **auth_headers)
+
+        assert response.status_code == 400
+        assert 'no longer allowed' in response.json()['detail']
+
+    def test_local_paths_need_the_escape_hatch(self, user, vault_env, bare_repo, settings):
+        """ローカルパスは VAULT_ALLOW_LOCAL_REPOS が真のときだけ通ることを確認する。"""
+        make_vault_config(user, str(bare_repo))
+
+        assert get_vault_service(user).repo_url == str(bare_repo)
+
+        settings.VAULT_ALLOW_LOCAL_REPOS = False
+        with pytest.raises(VaultConfigError):
+            get_vault_service(user)
+
+    def test_status_still_answers_for_a_disallowed_url(
+        self, client, auth_headers, disallowed_config
+    ):
+        """status だけは 200 のまま返ることを確認する（契約 §1）。"""
+        response = client.get('/api/vault/status/', **auth_headers)
+
+        assert response.status_code == 200
+        assert response.json()['configured'] is True
+
+
+class TestGithubBlobUrlRoundTrip:
+    """GET の導出値をそのまま PUT で返しても、明示指定として固定しないことを確認する。"""
+
+    def _put(self, client, headers, **overrides):
+        payload = {
+            'repo_url': 'git@github.com:example/vault.git',
+            'branch': 'main',
+            'inbox_dir': '00_Inbox',
+            'index_exclude_dirs': None,
+            'github_blob_url': '',
+        }
+        payload.update(overrides)
+        return client.put(
+            '/api/vault/config/',
+            data=json.dumps(payload),
+            content_type='application/json',
+            **headers,
+        )
+
+    def test_echoed_derived_value_is_not_stored(self, client, auth_headers, vault_env, db, user):
+        """導出値をそのまま送り返したら空として保存することを確認する。"""
+        derived = client.put(
+            '/api/vault/config/',
+            data=json.dumps(
+                {'repo_url': 'git@github.com:example/vault.git', 'branch': 'main'}
+            ),
+            content_type='application/json',
+            **auth_headers,
+        ).json()['github_blob_url']
+
+        self._put(client, auth_headers, github_blob_url=derived)
+
+        assert VaultConfig.objects.get(user=user).github_blob_url == ''
+
+    def test_link_follows_a_later_repo_change(self, client, auth_headers, vault_env, db):
+        """導出値を送り返した後に repo_url を変えても、リンクが追随することを確認する。"""
+        derived = self._put(client, auth_headers).json()['github_blob_url']
+        self._put(client, auth_headers, github_blob_url=derived)
+
+        moved = self._put(
+            client,
+            auth_headers,
+            repo_url='git@github.com:example/moved.git',
+            github_blob_url=derived,
+        ).json()
+
+        assert moved['github_blob_url'] == (
+            'https://github.com/example/moved/blob/{branch}/{path}?plain=1'
+        )
+
+    def test_a_genuinely_custom_template_is_kept(self, client, auth_headers, vault_env, db, user):
+        """導出値と違うテンプレートは明示指定として保存することを確認する。"""
+        custom = 'https://github.com/example/vault/blob/{branch}/{path}'
+
+        self._put(client, auth_headers, github_blob_url=custom)
+
+        assert VaultConfig.objects.get(user=user).github_blob_url == custom
+
+
+class TestGitAuthorDefaults:
+    def test_default_email_passes_validation(self):
+        """既定のメールアドレスが検証を通ることを確認する。
+
+        以前の既定 ``vault-web@localhost`` はドメインにドットが無く、
+        author を省略した保存が 400 になっていた。
+        """
+        assert validate_git_author_email(DEFAULT_GIT_AUTHOR_EMAIL) == DEFAULT_GIT_AUTHOR_EMAIL
+        assert validate_git_author_name(DEFAULT_GIT_AUTHOR_NAME) == DEFAULT_GIT_AUTHOR_NAME
+
+    def test_put_without_author_fields_succeeds(self, client, auth_headers, vault_env, db, user):
+        """author 項目を省略した PUT が 200 になることを確認する。"""
+        response = client.put(
+            '/api/vault/config/',
+            data=json.dumps({'repo_url': 'git@github.com:example/vault.git', 'branch': 'main'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code == 200
+        assert response.json()['git_author_email'] == DEFAULT_GIT_AUTHOR_EMAIL
+
+    def test_omitted_author_keeps_the_existing_value(
+        self, client, auth_headers, vault_env, db, user
+    ):
+        """送られなかった author 項目は既存値を維持することを確認する。"""
+        make_vault_config(
+            user,
+            'git@github.com:example/vault.git',
+            git_author_name='既存の名前',
+            git_author_email='existing@example.com',
+        )
+
+        data = client.put(
+            '/api/vault/config/',
+            data=json.dumps({'repo_url': 'git@github.com:example/vault.git', 'branch': 'main'}),
+            content_type='application/json',
+            **auth_headers,
+        ).json()
+
+        assert data['git_author_name'] == '既存の名前'
+        assert data['git_author_email'] == 'existing@example.com'
+
+    def test_invalid_stored_author_is_replaced_by_the_default(
+        self, client, auth_headers, vault_env, db, user
+    ):
+        """検証を通らない既存値は 400 にせず既定値へ置き換えることを確認する。
+
+        古い既定 ``vault-web@localhost`` が入ったままの環境で、author を触らない
+        保存が通らなくなるのを避ける。
+        """
+        make_vault_config(
+            user, 'git@github.com:example/vault.git', git_author_email='vault-web@localhost'
+        )
+
+        response = client.put(
+            '/api/vault/config/',
+            data=json.dumps({'repo_url': 'git@github.com:example/vault.git', 'branch': 'main'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code == 200
+        assert response.json()['git_author_email'] == DEFAULT_GIT_AUTHOR_EMAIL
+
+    def test_an_explicitly_sent_invalid_author_is_still_rejected(
+        self, client, auth_headers, vault_env, db
+    ):
+        """送られた値が不正なときは黙って直さず 400 にすることを確認する。"""
+        response = client.put(
+            '/api/vault/config/',
+            data=json.dumps(
+                {
+                    'repo_url': 'git@github.com:example/vault.git',
+                    'branch': 'main',
+                    'git_author_email': 'not-an-email',
+                }
+            ),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code == 400
+
+
 class TestGitAuthorValidation:
     @pytest.mark.parametrize('name', ['vault-web', '山田 太郎', "O'Brien"])
     def test_accepts_ordinary_names(self, name):
@@ -1010,14 +1383,73 @@ class TestGitAuthorValidation:
 
 
 class TestVaultConfigThrottle:
+    @pytest.fixture(autouse=True)
+    def _clear_throttle_cache(self):
+        """throttle のカウンタはキャッシュ共有なので、テストごとに消す。"""
+        cache.clear()
+        yield
+        cache.clear()
+
     def test_no_throttle_when_the_rate_is_empty(self, client, auth_headers, vault_env, db):
         """レート未設定（DEV / テスト既定）では制限が掛からないことを確認する。"""
-        assert not vault_api.vault_config_throttle
+        assert settings.THROTTLE_VAULT_CONFIG_RATE == ''
 
         for _ in range(3):
             assert client.post(
                 '/api/vault/config/deploy-key/', **auth_headers
             ).status_code == 200
+
+    def test_returns_429_beyond_the_configured_rate(
+        self, client, auth_headers, vault_env, db, settings
+    ):
+        """レートを超えたら 429 になることを確認する。"""
+        settings.THROTTLE_VAULT_CONFIG_RATE = '2/m'
+
+        first = client.post('/api/vault/config/deploy-key/', **auth_headers)
+        second = client.post('/api/vault/config/deploy-key/', **auth_headers)
+        third = client.post('/api/vault/config/deploy-key/', **auth_headers)
+
+        assert [first.status_code, second.status_code] == [200, 200]
+        assert third.status_code == 429
+
+    def test_counters_are_separate_per_user(
+        self, client, auth_headers, other_auth_headers, vault_env, other_user, db, settings
+    ):
+        """あるユーザーが上限に達しても別ユーザーは通ることを確認する。"""
+        settings.THROTTLE_VAULT_CONFIG_RATE = '2/m'
+        for _ in range(2):
+            client.post('/api/vault/config/deploy-key/', **auth_headers)
+
+        assert client.post('/api/vault/config/deploy-key/', **auth_headers).status_code == 429
+        assert (
+            client.post('/api/vault/config/deploy-key/', **other_auth_headers).status_code == 200
+        )
+
+    def test_counters_are_separate_per_endpoint_group(
+        self, client, auth_headers, service, settings
+    ):
+        """設定操作の消費が同期の上限を食わないことを確認する。
+
+        ninja の既定 ``AuthRateThrottle`` は scope が共通で、用途をまたいで
+        同じカウンタを共有してしまう。
+        """
+        settings.THROTTLE_VAULT_CONFIG_RATE = '1/m'
+        settings.THROTTLE_VAULT_SYNC_RATE = '1/m'
+
+        assert client.post('/api/vault/config/deploy-key/', **auth_headers).status_code == 200
+        assert client.post('/api/vault/config/deploy-key/', **auth_headers).status_code == 429
+        # 設定側で上限に達していても同期は 1 回分残っている
+        assert client.post('/api/vault/sync/', **auth_headers).status_code == 200
+
+    def test_429_body_uses_a_plain_detail(self, client, auth_headers, vault_env, db, settings):
+        """429 の本文が他のエラーと同じ ``detail`` の定型文であることを確認する。"""
+        settings.THROTTLE_VAULT_CONFIG_RATE = '1/m'
+        client.post('/api/vault/config/deploy-key/', **auth_headers)
+
+        response = client.post('/api/vault/config/deploy-key/', **auth_headers)
+
+        assert response.status_code == 429
+        assert response.json() == {'detail': 'too many requests'}
 
 
 class TestNoteChunkIsolation:

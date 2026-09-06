@@ -307,8 +307,10 @@ BACKEND_PUBLIC_URL = config('BACKEND_PUBLIC_URL', default='')
 # ---------------------------------------------------------------------------
 # vault の接続設定（repo_url / branch / Deploy Key / 除外ディレクトリなど）は
 # ユーザーごとの DB モデル vault.VaultConfig に持つ。サーバ側の設定はこの
-# 作業領域だけで、配下に <user.id>/repo（clone）・<user.id>/ssh（鍵）・
-# <user.id>/vault.lock を作る。
+# 作業領域だけで、配下に <user.id>/repo（clone）・<user.id>/ssh（鍵）と、
+# それらとは別に .locks/<user.id>.lock（排他ロック）を作る。ロックを別階層に
+# 置くのは、設定削除で <user.id>/ ごと消したときに保持中のロックファイルが
+# 消えて排他が破れるのを防ぐため。
 VAULT_DATA_DIR = config('VAULT_DATA_DIR', default=str(BASE_DIR / 'vault-data'))
 # clone を許可する git ホスト（カンマ区切り）。repo_url はここに完全一致する
 # ホストへの SSH（ユーザーは git、ポート指定なし）だけを受け付ける。任意ホストを
@@ -319,6 +321,10 @@ VAULT_ALLOWED_GIT_HOSTS = config(
     default='github.com,gitlab.com,bitbucket.org,codeberg.org',
     cast=lambda v: [s.strip() for s in v.split(',') if s.strip()],
 )
+# ローカルパスの clone 元を許すか。tmp_path の bare リポジトリを使うテストのための
+# 逃げ道で、通常は False。True にすると git 経由でサーバ内の任意リポジトリを
+# 読めてしまうため、本番では絶対に有効化しない。
+VAULT_ALLOW_LOCAL_REPOS = config('VAULT_ALLOW_LOCAL_REPOS', default=False, cast=bool)
 
 # OpenAI（embedding 専用。回答生成は Anthropic）
 OPENAI_API_KEY = config('OPENAI_API_KEY', default='')
@@ -413,6 +419,14 @@ THROTTLE_REFRESH_RATE = config('THROTTLE_REFRESH_RATE', default='30/m' if ENV ==
 # 連打と、ls-remote を使った到達性の総当たりを抑える。
 THROTTLE_VAULT_CONFIG_RATE = config(
     'THROTTLE_VAULT_CONFIG_RATE', default='10/m' if ENV == 'PROD' else ''
+)
+# 同期は git fetch と再インデックスを伴い重い。正規利用でも押されるので緩め。
+THROTTLE_VAULT_SYNC_RATE = config(
+    'THROTTLE_VAULT_SYNC_RATE', default='6/m' if ENV == 'PROD' else ''
+)
+# チャット送信は Anthropic の課金につながるため、暴走を止める意味で上限を置く。
+THROTTLE_VAULT_CHAT_RATE = config(
+    'THROTTLE_VAULT_CHAT_RATE', default='20/m' if ENV == 'PROD' else ''
 )
 
 # ---------------------------------------------------------------------------

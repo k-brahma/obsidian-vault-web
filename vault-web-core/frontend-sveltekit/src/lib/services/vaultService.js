@@ -155,6 +155,7 @@ const KNOWN_DETAILS = {
   'sync already running': '同期または保存を実行中です。しばらく待ってからやり直してください。',
   'vault not configured': 'vault が未設定です。Vault 設定から接続情報を登録してください。',
   'title too long': 'タイトルが長すぎます（100 文字まで）。',
+  'too many requests': '操作が多すぎます。しばらく待ってからやり直してください。',
 }
 
 export function getVaultError(error, fallback = '処理に失敗しました。') {

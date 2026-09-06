@@ -157,7 +157,7 @@ vault の `.md` を含むディレクトリツリー。除外ディレクトリ�
 {"title": "思いついたこと", "body": "本文（Markdown）"}
 ```
 
-- `title` は任意（**100 文字まで**。超えると 400 `title too long`）。空なら `YYYY-MM-DD-HHMM-memo` を使う。ファイル名は UTF-8 で 200 バイトに切り詰める。
+- `body` は 100,000 文字まで（超過は 422）。`title` は任意（**100 文字まで**。超えると 400 `title too long`）。空なら `YYYY-MM-DD-HHMM-memo` を使う。ファイル名は UTF-8 で 200 バイトに切り詰める。
 - 保存先は `00_Inbox/YYYY-MM-DD-<title>.md`。同名があれば `-2`, `-3` …。
 - ファイル名に使えない文字（`/ \ : * ? " < > |`）は `-` に置換。
 - ファイル内容:
@@ -315,10 +315,12 @@ vault の接続情報は `.env` ではなく DB の `VaultConfig`（ユーザー
 
 - 無ければ作成、あれば更新。`github_blob_url` が空なら GitHub の URL から自動導出（GitHub 以外は空 = リンクなし）。値を入れる場合は `https://` 始まりで `{path}` を含み、置換子は `{branch}` と `{path}` だけ（他の `{`・`}` は 400）。
 - `inbox_dir` はパスの安全規則（相対・`..` なし・ドット始まりなし）に従う 1 階層以上のディレクトリ名。
-- `git_author_name`（100 文字まで）と `git_author_email`（254 文字まで）は、改行・制御文字・`<`・`>` を含められない。`git_author_email` は簡易的な形式チェックを通る必要がある。
+- `git_author_name`（100 文字まで）と `git_author_email`（254 文字まで）は、改行・制御文字・`<`・`>` を含められない。`git_author_email` は簡易的な形式チェックを通る必要がある。**この 2 つは省略可**で、省略時は既存値を維持する（既存値が無い / 検証を通らない場合は既定値 `vault-web` / `vault-web@example.com`）。
+- `github_blob_url` に `GET` が返した導出値をそのまま送り返した場合は「指定なし」として扱う（そのまま保存すると、あとで `repo_url` を変えても旧リポジトリへのリンクが固定されるため）。
 - レスポンスは `GET` と同じ形に `"reset": true|false` を足したもの。
-- 400: 検証エラー（`detail` に理由）。
-- 409: そのユーザーの同期 / クイックメモが実行中（設定変更は clone を消しうるので排他する）。`DELETE /config/` と `POST /config/deploy-key/` も同様。
+- 400: 検証エラー（`detail` に理由）。保存済みの `repo_url` が現在の許可ホストから外れている場合も 400（`detail` は `repo_url is no longer allowed: …`）。
+- 409: そのユーザーの同期 / クイックメモが実行中（設定変更は clone を消しうるので排他する）。`DELETE /config/`・`POST /config/deploy-key/`・`POST /config/test/` も同様。
+- 429: レート制限（`{"detail": "too many requests"}`）。`POST /config/deploy-key/`・`POST /config/test/`・`POST /sync/`・`POST /chat/threads/{id}/messages/` に掛かる（本番のみ既定で有効）。
 
 ### `POST /api/vault/config/deploy-key/`
 

@@ -19,6 +19,8 @@ from pgvector.django import VectorField
 from accounts.crypto import decrypt_secret, encrypt_secret
 
 from .validators import (
+    DEFAULT_GIT_AUTHOR_EMAIL,
+    DEFAULT_GIT_AUTHOR_NAME,
     VaultConfigError,
     default_github_blob_url,
     default_index_exclude_dirs,
@@ -30,6 +32,10 @@ from .validators import (
     validate_inbox_dir,
     validate_repo_url,
 )
+
+#: ロックファイルを置くディレクトリ名（``VAULT_DATA_DIR`` 直下）。
+#: 利用者ごとの作業領域とは別階層にして、削除の巻き添えを避ける。
+LOCK_DIR_NAME = '.locks'
 
 
 class VaultConfig(models.Model):
@@ -48,8 +54,8 @@ class VaultConfig(models.Model):
     )
     repo_url = models.CharField(max_length=500, blank=True, default='')
     branch = models.CharField(max_length=200, default='main')
-    git_author_name = models.CharField(max_length=200, default='vault-web')
-    git_author_email = models.CharField(max_length=254, default='vault-web@localhost')
+    git_author_name = models.CharField(max_length=200, default=DEFAULT_GIT_AUTHOR_NAME)
+    git_author_email = models.CharField(max_length=254, default=DEFAULT_GIT_AUTHOR_EMAIL)
     inbox_dir = models.CharField(max_length=200, default='00_Inbox')
     index_exclude_dirs = models.JSONField(default=default_index_exclude_dirs, blank=True)
     github_blob_url = models.CharField(max_length=500, blank=True, default='')
@@ -67,7 +73,11 @@ class VaultConfig(models.Model):
     # ------------------------------------------------------------------
     @property
     def data_dir(self) -> Path:
-        """このユーザーの clone・鍵・ロックを置く親ディレクトリ。"""
+        """このユーザーの clone と鍵を置く親ディレクトリ。
+
+        設定を消すときはここごと削除する。**ロックファイルはここに置かない**
+        （:attr:`lock_path` 参照）。
+        """
         return Path(settings.VAULT_DATA_DIR) / str(self.user_id)
 
     @property
@@ -82,8 +92,14 @@ class VaultConfig(models.Model):
 
     @property
     def lock_path(self) -> Path:
-        """sync / capture を直列化するロックファイル。ユーザーごとに独立。"""
-        return self.data_dir / 'vault.lock'
+        """sync / capture / 設定変更を直列化するロックファイル。
+
+        **``data_dir`` の外**（``<VAULT_DATA_DIR>/.locks/<user.id>.lock``）に置く。
+        ``flock`` は inode に紐づくので、設定削除で ``data_dir`` ごと消すと保持中の
+        ロックファイルまで消え、別リクエストが同じパスに新しい inode を作って
+        同時にロックを取れてしまう。削除対象外の場所に固定してそれを防ぐ。
+        """
+        return Path(settings.VAULT_DATA_DIR) / LOCK_DIR_NAME / f'{self.user_id}.lock'
 
     @property
     def effective_github_blob_url(self) -> str:

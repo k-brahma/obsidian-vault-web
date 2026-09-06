@@ -54,11 +54,13 @@ Google OAuth は第1段階では未設定でよい（email/password + MFA でロ
 7. ログイン後に `/settings/account` で MFA（TOTP）を有効にする
 
 ## 運用
-- backend は非 root（`appuser`）で動く。`/vault-data` ボリューム（ユーザーごとに `<user.id>/repo`、`ssh`、`vault.lock`）は Dockerfile で `appuser` 所有にしてあるが、古いイメージで作られたボリュームが root 所有のままなら `docker compose exec -u root backend chown -R appuser:appuser /vault-data` で直す
+- backend は非 root（`appuser`）で動く。`/vault-data` ボリューム（ユーザーごとに `<user.id>/repo`、`<user.id>/ssh` と、別階層の `.locks/<user.id>.lock`）は Dockerfile で `appuser` 所有にしてあるが、古いイメージで作られたボリュームが root 所有のままなら `docker compose exec -u root backend chown -R appuser:appuser /vault-data` で直す
 - **migration `vault.0002_multitenant` は実質ロールバック不可**（`VaultConfig` テーブルと `Note.user` / `SyncState.user` を作り、旧来の `path` 単独一意制約を張り替える）。適用前に必ず `pg_dump -Fc` を取り、**利用者がちょうど 1 人であることを確認してから流す**。既存の索引が残っているのに利用者が 1 人でない場合、migration は例外（`AmbiguousVaultOwnerError`）で止まる（embedding 済みの索引を黙って捨てないため）。止まったら利用者を 1 人にするか、索引を捨ててよいなら `vault_note` / `vault_syncstate` を空にしてから再実行する
 - `.env` + `secrets/vault_deploy_key` 方式からの移行は `python manage.py vault_config_import --user <email> --repo-url <url> --branch main --deploy-key-file /run/secrets/vault_deploy_key --adopt-clone /vault-data/repo`（mount を外す前に実行）
 - `repo_url` は `VAULT_ALLOWED_GIT_HOSTS`（既定 `github.com,gitlab.com,bitbucket.org,codeberg.org`）のホストへの SSH のみ受け付ける。自前の git ホストを使う場合はここに足す
-- 利用者を削除すると `VaultConfig` の `pre_delete` で `<VAULT_DATA_DIR>/<user.id>/`（clone と Deploy Key の秘密鍵）も消える。volume に平文の鍵を残さないための仕組みなので、消えていることを削除後に確認する
+- 利用者を削除すると `VaultConfig` の `pre_delete` が commit 後に `<VAULT_DATA_DIR>/<user.id>/`（clone と Deploy Key の秘密鍵）も消す。volume に平文の鍵を残さないための仕組みなので、消えていることを削除後に確認する。定期 purge（`delete_due_accounts`）は作業領域を消せなかった場合や同期の実行中はそのユーザーを `purge_failed` として残し、次回に再試行する
+- 排他ロックは `<VAULT_DATA_DIR>/.locks/<user.id>.lock`。作業領域を手で消すときも、このディレクトリは残すこと
+- `VAULT_ALLOW_LOCAL_REPOS` は**本番で有効にしない**（有効にすると git 経由でサーバ内のリポジトリを読めてしまう。既定は無効）
 - **backend / frontend を再ビルド・再起動したら nginx-proxy も再起動する**（upstream の IP キャッシュ）
 - vault の clone は volume `vault_repo`（`/vault-data`）にある。`docker compose down -v` は絶対に使わない
 - PC 側で main に push したあと、Web で「同期」を押せば差分だけ再インデックスされる（Webhook は第5段階で追加予定）

@@ -247,7 +247,10 @@ vault-web/
 - 書き込みは `VaultConfig.inbox_dir`（既定 `00_Inbox`）配下の**新規ファイルのみ**。既存ファイルの上書き・削除はしない
 - 設定値そのものも検証する（`vault/validators.py`）。`repo_url` は `VAULT_ALLOWED_GIT_HOSTS` のホストへの SSH（ユーザーは `git`、IP・ポート指定不可）のみ、`branch` は `git check-ref-format --branch` に通る名前のみ、`inbox_dir` はパスの安全規則に従う相対パスのみ
 - Inbox への書き込みは、途中のディレクトリが symlink でないことを 1 段ずつ確認し、`O_CREAT|O_EXCL|O_NOFOLLOW` で作る（リポジトリ側に仕込まれた symlink で他テナントの領域へ書けないようにする）
-- 利用者を消すと `VaultConfig` の `pre_delete`（`vault/signals.py`）で `<VAULT_DATA_DIR>/<user.id>/` ごと消える。volume に平文の Deploy Key を残さない
+- 利用者を消すと `VaultConfig` の `pre_delete`（`vault/signals.py`）が `transaction.on_commit` で `<VAULT_DATA_DIR>/<user.id>/` を消す。volume に平文の Deploy Key を残さない（ロールバックされた削除では消さない）
+- 排他ロックは `<VAULT_DATA_DIR>/.locks/<user.id>.lock`。作業領域の**外**に置くのは、設定削除で保持中のロックファイルごと消えると排他が破れるため（`flock` は inode に紐づく）
+- 保存済みの `repo_url` は git に渡す直前にもう一度 allowlist を確認する（設定を締めた後に古い値が使われないように）
+- **今後の課題**: `known_hosts` は `StrictHostKeyChecking=accept-new`（初回接続を信頼する TOFU）。allowlist ホストの公開鍵を同梱して `StrictHostKeyChecking=yes` にするのが望ましい
 
 ### 同期とインデックス
 
@@ -340,11 +343,12 @@ FIELD_ENCRYPTION_KEY=...      # Fernet key（MFA secret と Deploy Key の暗号
 ```
 
 vault の接続情報（リポジトリ URL・branch・commit author・Deploy Key）は `.env` に**書かない**。
-画面で設定して DB（`vault.VaultConfig`）に入る。サーバ側の vault 関連設定は次の 3 つだけ:
+画面で設定して DB（`vault.VaultConfig`）に入る。サーバ側の vault 関連設定は次のものだけ:
 
 - `VAULT_DATA_DIR` — clone・鍵・ロックを置く親ディレクトリ（compose が `/vault-data` を渡す）
 - `VAULT_ALLOWED_GIT_HOSTS` — clone を許可する git ホスト（既定 `github.com,gitlab.com,bitbucket.org,codeberg.org`）。自前の git ホストを使うときだけ足す
-- `THROTTLE_VAULT_CONFIG_RATE` — Deploy Key 生成と接続テストのレート制限（PROD 既定 `10/m`、それ以外は無効）
+- `VAULT_ALLOW_LOCAL_REPOS` — ローカルパスの clone 元を許すか（既定 `False`）。テスト専用の逃げ道で、**本番では有効化しない**
+- `THROTTLE_VAULT_CONFIG_RATE` / `THROTTLE_VAULT_SYNC_RATE` / `THROTTLE_VAULT_CHAT_RATE` — 鍵生成・接続テスト / 同期 / チャット送信のレート制限（PROD 既定 `10/m` / `6/m` / `20/m`、それ以外は無効）
 
 ## Frontend Coding Rules
 - frontend を変更する前に `vault-web-core/frontend-sveltekit/CODING_POLICY.md` を確認すること。

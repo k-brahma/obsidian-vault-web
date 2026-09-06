@@ -15,6 +15,7 @@ API・indexer・管理コマンドはすべてこのクラス経由でファイ�
 """
 
 import base64
+import errno
 import fcntl
 import hashlib
 import logging
@@ -34,7 +35,13 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from django.utils import timezone
 
 from .models import Note, SyncState, VaultConfig
-from .validators import GIT_COMMAND, VaultConfigError, render_blob_url, validate_relative_dir
+from .validators import (
+    GIT_COMMAND,
+    VaultConfigError,
+    ensure_repo_url_allowed,
+    render_blob_url,
+    validate_relative_dir,
+)
 
 logger = logging.getLogger('vault')
 
@@ -177,10 +184,18 @@ def ssh_fingerprint(public_raw: str) -> str:
 def _write_private_key(key_path: Path, content: str) -> None:
     """Deploy Key の秘密鍵を 0600 で書き出す。
 
-    ``write_text`` してから ``chmod`` すると、umask 次第で一瞬 group / other から
-    読める窓ができる。``os.open`` にモードを渡して**最初から 0600 で作る**。
+    露出する窓を作らないために 2 つの工夫をしている:
+
+    - **新しい一時ファイルに書いてから :func:`os.replace` で差し替える。**
+      既存ファイルを ``O_TRUNC`` で開き直してもモードは既存のまま（例えば 0644）
+      なので、後から ``chmod`` するまでの間に読まれうる。一時ファイルなら
+      ``O_EXCL`` で「最初から 0600 の新しい inode」に書ける。差し替えは
+      ``os.replace`` なので、読み手から見て中途半端な状態にもならない。
+    - ``os.fchmod`` を書き込み前に必ず通す（``os.open`` の mode は umask で
+      削られるため）。
+
     既存が symlink や非通常ファイルなら（別の場所へ書かせる細工なので）消してから
-    作り直し、``O_NOFOLLOW`` で競合時も辿らないようにする。
+    作り直す。``O_NOFOLLOW`` で競合時も辿らない。
     """
     try:
         info = key_path.lstat()
@@ -199,10 +214,19 @@ def _write_private_key(key_path: Path, content: str) -> None:
         except OSError:
             pass
 
-    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as fh:
-        fh.write(content)
-    os.chmod(key_path, 0o600)
+    tmp_path = key_path.with_name(f'.{key_path.name}.tmp')
+    tmp_path.unlink(missing_ok=True)
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | O_NOFOLLOW, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except BaseException:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    os.replace(tmp_path, key_path)
 
 
 def reset_data(config: VaultConfig) -> dict:
@@ -351,6 +375,8 @@ class VaultService:
         """
         if not self.repo_url:
             raise VaultConfigError('repo_url is not configured')
+        # 保存済みの値でも、いま許可されているかを毎回確かめてから git に渡す
+        ensure_repo_url_allowed(self.repo_url)
 
         self.work_root.mkdir(parents=True, exist_ok=True)
         try:
@@ -397,6 +423,8 @@ class VaultService:
             return False
         if not self.repo_url:
             raise VaultGitError('repo_url is not configured')
+        # clone は外部接続を伴うので、ここでも許可されている URL か確かめる
+        ensure_repo_url_allowed(self.repo_url)
 
         self.clone_dir.parent.mkdir(parents=True, exist_ok=True)
         logger.info('cloning vault repository for user=%s', self.config.user_id)
@@ -812,7 +840,12 @@ class VaultService:
             try:
                 info = current.lstat()
             except FileNotFoundError:
-                os.mkdir(current, 0o755)
+                try:
+                    os.mkdir(current, 0o755)
+                except FileExistsError:
+                    # 直前に別リクエストが作った。作成者は問わず、下の判定で
+                    # symlink / 非ディレクトリでないことを確かめる。
+                    pass
                 info = current.lstat()
             if stat.S_ISLNK(info.st_mode):
                 raise VaultPathError('inbox directory must not contain a symlink')
@@ -864,7 +897,12 @@ class VaultService:
             except FileExistsError:
                 continue
             except OSError as exc:
-                raise VaultPathError('the note file could not be created') from exc
+                # 名前が長すぎるのは入力起因なので 400、書き込めない（容量不足・
+                # read-only マウントなど）のはサーバ側の問題なので 502 に分ける。
+                if exc.errno == errno.ENAMETOOLONG:
+                    raise VaultPathError('title too long') from None
+                logger.error('failed to create the inbox note (errno=%s)', exc.errno)
+                raise VaultGitError('the note file could not be created') from None
 
             with os.fdopen(fd, 'w', encoding='utf-8', newline='\n') as fh:
                 fh.write(content)
@@ -969,10 +1007,14 @@ def get_vault_service(user) -> VaultService:
 
     :raises VaultNotConfiguredError: 設定が無い / ``repo_url`` が空の場合。
         API 層で 409 に変換する。
+    :raises VaultConfigError: 保存済みの ``repo_url`` が現在の規則では許可され
+        ない場合（allowlist を狭めた後など）。API 層で 400 に変換する。
     """
     config = get_vault_config(user)
     if config is None or not config.repo_url:
         raise VaultNotConfiguredError('vault not configured')
+    # DB に残っている値をそのまま git に渡さない（allowlist は後から狭められる）
+    ensure_repo_url_allowed(config.repo_url)
     return VaultService(config)
 
 

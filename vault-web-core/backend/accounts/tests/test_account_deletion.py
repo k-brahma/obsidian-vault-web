@@ -31,6 +31,8 @@ from accounts.account_deletion import (
 )
 from accounts.models import AccountDeletionAuditLog, AccountDeletionRequest
 from accounts.tasks import purge_due_accounts
+from vault.models import VaultConfig
+from vault.services import user_lock
 
 User = get_user_model()
 
@@ -372,6 +374,86 @@ class TestAccountDeletionPerformDueAccountDeletions:
         assert AccountDeletionAuditLog.objects.filter(
             user_id_text=str(user.id), event_type=AccountDeletionAuditLog.FILE_DELETE_FAILED
         ).exists()
+
+
+class TestAccountDeletionVaultWorkspace:
+    """vault の作業領域（clone と平文の Deploy Key）の後始末を検証する。
+
+    ここが失敗したまま purge を成功扱いにすると、**アカウントは消えたのに
+    平文の秘密鍵が volume に残る**。だから握りつぶさず purge ごと失敗させる。
+    """
+
+    @pytest.fixture
+    def scheduled_user_with_workspace(self, db, settings, tmp_path):
+        """作業領域を持つ、削除期限の来たユーザーを作る。"""
+        settings.VAULT_DATA_DIR = str(tmp_path / 'vault-data')
+        now = timezone.now()
+        user = _make_scheduled_user('vault-purge@example.com', now - timedelta(minutes=1))
+        config = VaultConfig.objects.create(user=user, repo_url='git@github.com:o/r.git')
+        (config.data_dir / 'repo').mkdir(parents=True)
+        (config.data_dir / 'ssh').mkdir(parents=True)
+        (config.data_dir / 'ssh' / 'id_key').write_text('PRIVATE\n', encoding='utf-8')
+        return user, config, now
+
+    def test_purges_the_workspace_with_the_account(
+        self, scheduled_user_with_workspace, django_capture_on_commit_callbacks
+    ):
+        """物理削除で clone と鍵が消えることを確認する。"""
+        user, config, now = scheduled_user_with_workspace
+        data_dir = config.data_dir
+
+        with django_capture_on_commit_callbacks(execute=True):
+            summary = perform_due_account_deletions(now=now)
+
+        assert summary['purged'] == 1
+        assert not User.objects.filter(id=user.id).exists()
+        assert not data_dir.exists()
+
+    def test_keeps_the_account_when_the_workspace_cannot_be_removed(
+        self, scheduled_user_with_workspace
+    ):
+        """作業領域を消せなければ purge を失敗にし、ユーザーを残すことを確認する。"""
+        user, config, now = scheduled_user_with_workspace
+
+        with patch.object(account_deletion.shutil, 'rmtree', side_effect=OSError('busy')):
+            summary = perform_due_account_deletions(now=now)
+
+        assert summary['failed'] == 1
+        assert User.objects.filter(id=user.id).exists()
+        assert config.data_dir.exists()
+        assert AccountDeletionAuditLog.objects.filter(
+            user_id_text=str(user.id), event_type=AccountDeletionAuditLog.PURGE_FAILED
+        ).exists()
+
+    def test_fails_when_the_directory_survives_removal(self, scheduled_user_with_workspace):
+        """rmtree が例外を出さずに消し残した場合も失敗にすることを確認する。"""
+        user, _config, now = scheduled_user_with_workspace
+
+        with patch.object(account_deletion.shutil, 'rmtree', return_value=None):
+            summary = perform_due_account_deletions(now=now)
+
+        assert summary['failed'] == 1
+        assert User.objects.filter(id=user.id).exists()
+
+    def test_defers_the_purge_while_the_vault_is_busy(self, scheduled_user_with_workspace):
+        """同期 / クイックメモの実行中は purge せず次回に回すことを確認する。"""
+        user, _config, now = scheduled_user_with_workspace
+
+        with user_lock(user):
+            summary = perform_due_account_deletions(now=now)
+
+        assert summary['failed'] == 1
+        assert User.objects.filter(id=user.id).exists()
+        assert AccountDeletionAuditLog.objects.filter(
+            user_id_text=str(user.id), event_type=AccountDeletionAuditLog.PURGE_FAILED
+        ).exists()
+
+    def test_is_a_no_op_without_a_vault_config(self, db, settings, tmp_path):
+        """設定の無いユーザーでは何もしないことを確認する。"""
+        settings.VAULT_DATA_DIR = str(tmp_path / 'vault-data')
+        user = _make_scheduled_user('no-vault@example.com', timezone.now())
+
+        assert account_deletion.purge_vault_workspace(user) is False
 
 
 class TestDeleteStorageFiles:

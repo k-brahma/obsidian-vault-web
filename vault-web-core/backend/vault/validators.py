@@ -52,6 +52,11 @@ FORBIDDEN_SCHEMES = ('ext::', 'file://', 'http://', 'https://', 'git://')
 #: ``index_exclude_dirs`` の既定値。ここが `VaultConfig` の default の実体。
 DEFAULT_INDEX_EXCLUDE_DIRS = ['scripts', 'tmp', 'logs', 'config', 'templates']
 
+#: commit author の既定値。``@localhost`` はドメインにドットが無く
+#: :func:`validate_git_author_email` を通らないため使わない。
+DEFAULT_GIT_AUTHOR_NAME = 'vault-web'
+DEFAULT_GIT_AUTHOR_EMAIL = 'vault-web@example.com'
+
 #: 1 ユーザーが指定できる除外ディレクトリ数の上限（誤入力の歯止め）。
 MAX_EXCLUDE_DIRS = 50
 
@@ -161,6 +166,35 @@ def validate_repo_url(url: str) -> str:
         )
 
     return raw
+
+
+def _looks_like_local_path(value: str) -> bool:
+    """テスト用のローカル bare リポジトリのパスか（絶対パスで scheme も ``@`` も無い）。"""
+    if not value or '://' in value or '@' in value:
+        return False
+    return value.startswith('/')
+
+
+def ensure_repo_url_allowed(url: str) -> str:
+    """**保存済みの** ``repo_url`` を git に渡す直前に検証し直す。
+
+    allowlist は後から狭められるし、DB を直接書き換えられることもある。保存時に
+    通ったからといって使用時に安全とは限らないので、``git`` を起動する経路
+    （:func:`~vault.services.get_vault_service`・``ensure_repo``・
+    ``test_connection``）でもう一度通す。
+
+    ``settings.VAULT_ALLOW_LOCAL_REPOS`` が真のときだけローカルパスを許す
+    （``tmp_path`` の bare リポジトリを相手にするテスト専用の逃げ道）。
+
+    :raises VaultConfigError: 現在の規則で許可されない場合。
+    """
+    raw = (url or '').strip()
+    if settings.VAULT_ALLOW_LOCAL_REPOS and _looks_like_local_path(raw):
+        return raw
+    try:
+        return validate_repo_url(raw)
+    except VaultConfigError as exc:
+        raise VaultConfigError(f'repo_url is no longer allowed: {exc}') from None
 
 
 def validate_branch(name: str) -> str:

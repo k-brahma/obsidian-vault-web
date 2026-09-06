@@ -23,6 +23,7 @@ from django.db import transaction
 from django.utils import timezone
 
 from vault.models import VaultConfig
+from vault.services import VaultBusyError, user_lock
 
 from .models import AccountDeletionAuditLog, AccountDeletionRequest, CustomUser
 
@@ -310,25 +311,45 @@ def collect_account_file_names(user: CustomUser) -> list[str]:
     return file_names
 
 
+class VaultWorkspacePurgeError(RuntimeError):
+    """vault の作業領域を消せなかった。アカウントの物理削除を中止する。"""
+
+
 def purge_vault_workspace(user: CustomUser) -> bool:
     """そのユーザーの vault 作業領域（clone と Deploy Key）を volume から消す。
 
-    `default_storage` ではなくサーバのディスク上にあるため
+    ``default_storage`` ではなくサーバのディスク上にあるため
     :func:`collect_account_file_names` の経路には乗らない。行が消えたあとでは
     ``<VAULT_DATA_DIR>/<user.id>/`` が誰のものか辿れなくなるので、**ユーザーを
-    消す前に**呼ぶ。失敗しても削除処理は止めない（消し残しはログで拾う）。
+    消す前に**呼ぶ。
 
-    :return: 消すべきディレクトリがあり、実際に消せたら ``True``。
+    **消せなかったら例外にする。** 握りつぶすと「アカウントは消えたのに平文の
+    Deploy Key が volume に残る」状態を成功として記録してしまう。呼び出し元は
+    purge を失敗として監査ログに残し、ユーザー行を残したまま次回に再試行する。
+
+    :return: 消すべきディレクトリがあり、実際に消せたら ``True``。無ければ
+        ``False``（消すものが無かった、の意味）。
+    :raises VaultWorkspacePurgeError: 削除に失敗した / 残骸が残った場合。
     """
     config = VaultConfig.objects.filter(user=user).first()
     if config is None:
         return False
 
     data_dir = config.data_dir
-    shutil.rmtree(data_dir, ignore_errors=True)
-    if data_dir.exists():
-        logger.warning('Failed to remove vault workspace for account %s', user.id)
+    if not data_dir.exists():
         return False
+
+    try:
+        shutil.rmtree(data_dir)
+    except OSError as exc:
+        raise VaultWorkspacePurgeError(
+            f'failed to remove the vault workspace for account {user.id}'
+        ) from exc
+
+    if data_dir.exists():
+        raise VaultWorkspacePurgeError(
+            f'vault workspace still present after removal for account {user.id}'
+        )
     return True
 
 
@@ -380,6 +401,10 @@ def _purge_single_account(user_id, now) -> str:
     削除しないよう、``select_for_update`` でロックした上で
     ``deletion_scheduled_for`` を読み直して判定する。
 
+    さらに **vault のユーザーロック**も取る。作業領域を消す処理なので、同じ
+    利用者の同期・クイックメモが動いている最中に走らせない。ロックを取れなければ
+    今回は ``failed`` として次回のジョブに回す。
+
     :return: ``'purged'`` / ``'skipped'`` / ``'failed'``
     """
     user_id_text = str(user_id)
@@ -395,15 +420,26 @@ def _purge_single_account(user_id, now) -> str:
             record_audit(user_id_text, AccountDeletionAuditLog.PURGE_STARTED)
             file_names = collect_account_file_names(user)
             # vault の clone と平文の Deploy Key は volume 上にあり、行が消えると
-            # 持ち主を辿れなくなる。削除前にここで落としておく（cascade 時の
-            # vault.signals と二重だが、どちらが先でも消え残らないようにする）。
-            purge_vault_workspace(user)
-            user.delete()
+            # 持ち主を辿れなくなる。同期・クイックメモと直列化した上で、削除前に
+            # ここで落としておく（cascade 時の vault.signals と二重だが、
+            # どちらが先でも消え残らないようにする）。
+            with user_lock(user):
+                purge_vault_workspace(user)
+                user.delete()
             record_audit(user_id_text, AccountDeletionAuditLog.PURGE_SUCCEEDED)
             transaction.on_commit(
                 lambda: _post_commit_file_cleanup(user_id_text, file_names)
             )
         return 'purged'
+    except VaultBusyError:
+        # 同期 / クイックメモの実行中。ユーザー行は残し、次回のジョブで再試行する。
+        logger.info('Account %s is busy syncing its vault; retrying next run', user_id_text)
+        record_audit(
+            user_id_text,
+            AccountDeletionAuditLog.PURGE_FAILED,
+            {'error': 'vault is busy'},
+        )
+        return 'failed'
     except Exception as exc:
         logger.exception('Failed to purge account %s', user_id_text)
         record_audit(

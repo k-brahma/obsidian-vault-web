@@ -344,6 +344,17 @@ class TestVaultApiCaptureNote:
 
         assert response.status_code in (400, 422)
 
+    def test_rejects_an_over_long_body(self, client, auth_headers, service):
+        """本文の上限を超えたら 422 で弾くことを確認する。"""
+        response = client.post(
+            '/api/vault/capture/',
+            data=json.dumps({'title': '長い本文', 'body': 'あ' * 100_001}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        assert response.status_code == 422
+
     def test_accepts_a_long_but_allowed_title(self, client, auth_headers, service):
         """上限内の長い日本語タイトルは作成できることを確認する。"""
         response = client.post(
