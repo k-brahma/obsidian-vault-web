@@ -4,6 +4,7 @@ backend（Django Ninja）と frontend（SvelteKit）を別々に作るための�
 **どちらかが変えたくなったら、先にこのファイルを更新してから実装する。**
 
 - すべて JWT 認証（`Authorization: Bearer`）。既存の `accounts` と同じ `AuthBearer`。
+- **マルチテナント**: vault の設定・clone・索引・チャットはすべて `request.auth`（ログインユーザー）に紐づく。他ユーザーのデータは存在しないものとして扱う（404、一覧に出ない）。設定が無いユーザーには §7 の `409 vault not configured` を返す。
 - prefix は `/api/vault/`。
 - エラーは既存と同じ `{"detail": "..."}`（`ErrorSchema`）。
 - 日時は ISO 8601（UTC、`Z` 付き）。
@@ -23,11 +24,12 @@ backend（Django Ninja）と frontend（SvelteKit）を別々に作るための�
   "note_count": 1776,
   "chunk_count": 9800,
   "embedding_enabled": true,
-  "github_repo_url": "https://github.com/your-name/your-vault"
+  "github_repo_url": "https://github.com/your-name/your-vault",
+  "configured": true
 }
 ```
 
-`last_synced_at` / `last_indexed_at` / `head_commit` は一度も同期していなければ `null`。
+`configured` が `false`（設定なし）のときは他の値は `null` / 0 で返す（status だけは 409 にしない）。`last_synced_at` / `last_indexed_at` / `head_commit` は一度も同期していなければ `null`。
 
 ### `POST /api/vault/sync/`
 
@@ -264,3 +266,92 @@ data: {"done": true, "message_id": 34}
 
 ナビ: 保存 / ノート / 検索 / AI相談（`nav.capture` / `nav.vault` / `nav.search` / `nav.chat`）。
 右上の「同期」ボタン（または `/vault` 内）で `POST sync/` を呼び、結果をトーストで出す。
+
+## 7. ユーザーごとの vault 設定（マルチテナント）
+
+vault の接続情報は `.env` ではなく DB の `VaultConfig`（ユーザーに 1:1）に持つ。サーバ側の `.env` に残るのは `VAULT_DATA_DIR`（clone・鍵・ロックを置く親ディレクトリ）と AI のキーだけ。
+
+- clone 先: `<VAULT_DATA_DIR>/<user.id>/repo`、鍵: `<VAULT_DATA_DIR>/<user.id>/ssh/`、ロック: `<VAULT_DATA_DIR>/<user.id>/vault.lock`。ユーザーをまたいで共有しない。
+- Deploy Key の秘密鍵は DB に **暗号化**（`FIELD_ENCRYPTION_KEY`、MFA secret と同じ方式）して保存し、API からは**絶対に返さない**。返すのは公開鍵と fingerprint だけ。
+- `repo_url` は SSH 形式のみ受け付ける: `git@host:owner/repo.git` または `ssh://git@host/owner/repo.git`。`-` 始まり・空白・`ext::`・`file://`・ローカルパス・`https://` は 400。`branch` は `git check-ref-format --branch` に通る名前のみ（`-` 始まり不可）。
+- `repo_url` か `branch` を変更したら、そのユーザーの clone・`Note`・`NoteChunk`・`SyncState` を破棄する（索引は旧リポジトリのものなので）。チャット履歴は残す。レスポンスに `"reset": true` を含める。
+- 設定が無い状態で §1〜§5 の API（`status/` を除く）を呼ぶと `409 {"detail": "vault not configured"}`。frontend は 409 を受けたら `/settings/vault` へ誘導する。
+
+### `GET /api/vault/config/`
+
+```json
+{
+  "configured": true,
+  "repo_url": "git@github.com:your-name/your-vault.git",
+  "branch": "main",
+  "git_author_name": "vault-web",
+  "git_author_email": "vault-web@example.com",
+  "inbox_dir": "00_Inbox",
+  "index_exclude_dirs": ["scripts", "tmp", "logs", "config", "templates"],
+  "github_blob_url": "https://github.com/your-name/your-vault/blob/{branch}/{path}?plain=1",
+  "deploy_key_public": "ssh-ed25519 AAAA… vault-web (user@example.com)",
+  "deploy_key_fingerprint": "SHA256:…",
+  "has_deploy_key": true,
+  "clone_present": true,
+  "updated_at": "…"
+}
+```
+
+設定が無ければ `configured: false` で、他は既定値（`repo_url` は `""`、`has_deploy_key` は `false`）。
+
+### `PUT /api/vault/config/`
+
+```json
+{
+  "repo_url": "git@github.com:your-name/your-vault.git",
+  "branch": "main",
+  "git_author_name": "vault-web",
+  "git_author_email": "vault-web@example.com",
+  "inbox_dir": "00_Inbox",
+  "index_exclude_dirs": ["scripts", "tmp"],
+  "github_blob_url": ""
+}
+```
+
+- 無ければ作成、あれば更新。`github_blob_url` が空なら GitHub の URL から自動導出（GitHub 以外は空 = リンクなし）。
+- `inbox_dir` はパスの安全規則（相対・`..` なし・ドット始まりなし）に従う 1 階層以上のディレクトリ名。
+- レスポンスは `GET` と同じ形に `"reset": true|false` を足したもの。
+- 400: 検証エラー（`detail` に理由）。
+
+### `POST /api/vault/config/deploy-key/`
+
+新しい ed25519 鍵ペアを生成して保存する（既存の鍵は置き換え）。本文なし。
+
+```json
+{"deploy_key_public": "ssh-ed25519 AAAA… vault-web (user@example.com)", "deploy_key_fingerprint": "SHA256:…"}
+```
+
+- 設定がまだ無ければ、既定値で `VaultConfig` を作ってから鍵を付ける（`repo_url` は空のまま）。
+
+### `POST /api/vault/config/test/`
+
+保存済みの設定と鍵で `git ls-remote` を実行して到達確認する（clone はしない）。
+
+```json
+{"ok": true, "message": "connected", "branch_found": true}
+```
+
+- 失敗時も 200 で `ok: false`、`message` に要約（鍵未登録、リポジトリなし、branch なし）。git の生出力から秘密情報が漏れないよう、`message` は定型文にする。
+- `repo_url` か鍵が無ければ 400。
+
+### `DELETE /api/vault/config/`
+
+設定・鍵・clone・索引（`Note` / `NoteChunk` / `SyncState`）を削除する。チャット履歴は残す。→ 204
+
+### 分離の検証（テストで必ず担保すること）
+
+- ユーザー B のトークンで A の `notes/` `resolve/` `search/` `tree/` `chat/threads/{id}/` を呼んでも A のデータが返らない（404 または空）。
+- B の `config/` は B のものだけ返り、A の鍵・URL が混ざらない。
+- `search/` の結果・AI の `sources`・`backlinks` に他ユーザーのノートが出ない（`Note.user` でフィルタ）。
+- clone ディレクトリとロックがユーザーごとに分かれている。
+- `repo_url` / `branch` / `inbox_dir` の不正値（オプション注入・パストラバーサル）が 400 になる。
+
+### `manage.py` コマンド
+
+- `vault_config_import --user <email> --repo-url <url> [--branch main] [--deploy-key-file <path>] [--adopt-clone <dir>]`: 既存環境（`.env` + `secrets/` 時代）からの移行用。鍵ファイルを読んで暗号化保存し、`--adopt-clone` があれば既存 clone をそのユーザーのディレクトリへ移す。
+- `reindex_vault --user <email> [--no-embed]`: そのユーザーの vault をフル再索引。

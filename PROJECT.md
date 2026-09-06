@@ -9,11 +9,12 @@ vault の内容はサーバ上の clone と DB のインデックスにのみ存
 ## 設計の要点
 
 - **Markdown の正本は GitHub リポジトリ**。サーバは `git clone` を持ち、DB には検索インデックス（パス・タイトル・frontmatter・チャンク・embedding）だけを置く。アプリをやめても vault はそのまま残る。
-- **利用者は 1 人**。公開登録は無効（`POST /api/auth/register` は常に 403、Google OAuth も未登録なら 403）。ユーザーは `createsuperuser` で作る。
+- **公開登録は無効**（`POST /api/auth/register` は常に 403、Google OAuth も未登録なら 403）。ユーザーは `createsuperuser` で作る。
+- **マルチテナント**。vault の接続設定・clone・索引・チャットはすべてユーザー単位に分かれる（`vault.VaultConfig`）。他ユーザーのデータは存在しないものとして扱う。
 - **Web からの書き込みは新規ファイル追加のみ**（`00_Inbox/YYYY-MM-DD-<title>.md`）。既存ノートは編集しない（PC 側の未 push 変更と競合させない）。既存ノートを直したいときは GitHub の該当ページへ飛ぶ。
 - **AI は読み取り専用**。vault への書き込みツールは持たせない。会話履歴は DB に置き、vault には書かない。
 - **MCP は後回し**。`vault/services.py` の `VaultService` を先に作り、必要になったら MCP で被せる。
-- GitHub 認証は対象リポジトリ限定の **Deploy Key（write）**。秘密鍵は `vault-web-core/secrets/vault_deploy_key`（.gitignore 済み）。開発中は専用 branch、本番は `main` を使う（`.env` の `VAULT_BRANCH`）。
+- GitHub 認証は対象リポジトリ限定の **Deploy Key（write）**。鍵は画面（`/settings/vault`）で生成し、秘密鍵は `FIELD_ENCRYPTION_KEY` で暗号化して DB に置く（API からは公開鍵と fingerprint しか返さない）。開発中は専用 branch、本番は `main` を使う（`VaultConfig.branch`）。
 
 API の取り決めは **`API_CONTRACT.md`** が正本。backend / frontend を別々に作るときはそちらを先に更新する。
 
@@ -216,7 +217,6 @@ vault-web/
 ├── scripts/playwright.sh
 ├── vault-web-core/
 │   ├── .env / .env.example
-│   ├── secrets/vault_deploy_key     # GitHub Deploy Key（.gitignore 済み）
 │   ├── docker-compose{.yml,.dev.yml,.local-ports.yml,.proxy.yml}
 │   ├── nginx.{dev,prod}.conf
 │   ├── backend/
@@ -233,22 +233,24 @@ vault-web/
 
 ## Domain Model (vault app)
 
-- `VaultService`（`vault/services.py`）— git 操作（clone / fetch / pull / commit / push、`GIT_SSH_COMMAND` で Deploy Key を使う）、パス検証、ノート読み出し、Inbox への新規ファイル追加。**API・indexer・管理コマンドはすべてこれを経由する。**
-- `Note` — インデックスされたノート 1 件。`path`（一意）、`title`、`frontmatter`（JSON）、`body`、`content_hash`、`size`、`modified_at`、`wikilinks`（JSON の配列）
+- `VaultConfig` — 1 ユーザー分の vault 接続設定（`repo_url`、`branch`、commit author、`inbox_dir`、`index_exclude_dirs`、Deploy Key）。**設定の正本はここで、`.env` ではない。** clone は `<VAULT_DATA_DIR>/<user.id>/repo`、鍵は `.../ssh/`、ロックは `.../vault.lock`。
+- `VaultService`（`vault/services.py`）— `VaultConfig` を 1 つ受け取り、git 操作（clone / fetch / pull / commit / push、`GIT_SSH_COMMAND` で Deploy Key を使う）、パス検証、ノート読み出し、Inbox への新規ファイル追加を行う。**API・indexer・管理コマンドはすべてこれを経由する。**
+- `Note` — インデックスされたノート 1 件。`user` FK、`path`（`(user, path)` で一意）、`title`、`frontmatter`（JSON）、`body`、`content_hash`、`size`、`modified_at`、`wikilinks`（JSON の配列）
 - `NoteChunk` — 見出し単位のチャンク。`note` FK、`ordinal`、`heading`、`content`、`embedding`（pgvector、1536 次元。embedding 未生成なら NULL）
-- `SyncState` — 1 行だけ。`head_commit`、`last_synced_at`、`last_indexed_at`
+- `SyncState` — ユーザーごとに 1 行。`head_commit`、`last_synced_at`、`last_indexed_at`
 - `ChatThread` / `ChatMessage` — AI 相談スレッド（ユーザー単位で複数）。`ChatMessage.sources` に根拠ノートを JSON で持つ
 
 ### パスの安全規則（`VaultService` で必ず検査する）
 
 - 相対パスのみ。`..`、絶対パス、`\`、symlink を拒否
-- `.md` のみ読み書き。`.git/`、ドット始まりディレクトリ、`VAULT_INDEX_EXCLUDE_DIRS` は対象外
-- 書き込みは `VAULT_INBOX_DIR`（`00_Inbox`）配下の**新規ファイルのみ**。既存ファイルの上書き・削除はしない
+- `.md` のみ読み書き。`.git/`、ドット始まりディレクトリ、`VaultConfig.index_exclude_dirs` は対象外
+- 書き込みは `VaultConfig.inbox_dir`（既定 `00_Inbox`）配下の**新規ファイルのみ**。既存ファイルの上書き・削除はしない
+- 設定値そのものも検証する（`vault/validators.py`）。`repo_url` は SSH 形式のみ、`branch` は `git check-ref-format --branch` に通る名前のみ、`inbox_dir` はパスの安全規則に従う相対パスのみ
 
 ### 同期とインデックス
 
 - `POST /api/vault/sync/`: `git fetch` → `pull --ff-only` → `content_hash` が変わった `.md` だけ再チャンク・再 embedding。消えたファイルは `Note` を削除。同時実行は 1 本（ロック）
-- 初回のフルインデックスは管理コマンド `python manage.py reindex_vault`（`--no-embed` で embedding をスキップ）
+- 初回のフルインデックスは管理コマンド `python manage.py reindex_vault --user <email>`（`--no-embed` で embedding をスキップ）
 - embedding は OpenAI `text-embedding-3-small`。`OPENAI_API_KEY` が空なら embedding を作らず、検索はキーワードのみで動く
 - 検索はキーワード（本文・タイトルの AND 部分一致）と意味検索（cosine）を RRF で融合
 
@@ -268,24 +270,43 @@ system prompt は `core/ai_prompts/templates/vault/concierge_system.txt`。根�
 - `/search` — キーワード検索
 - `/chat`, `/chat/[id]` — AI コンシェルジュ（スレッド一覧・会話）
 - `/settings/account` — アカウント・MFA（既存）
+- `/settings/vault` — vault の接続設定（リポジトリ URL・branch・Deploy Key の生成と接続テスト）
 
 ## Vault Setup
 
-1. vault リポジトリ → Settings → Deploy keys に `secrets/vault_deploy_key.pub` を **Allow write access** で登録する
-2. `.env` の `VAULT_REPO_URL` と `VAULT_BRANCH` を確認する（開発は専用 branch、本番は `main`）
-3. 起動後、初回だけフルインデックスを作る:
+vault の接続設定は `.env` ではなく **画面（`/settings/vault`）** で行う。ユーザーごとに独立している。
 
-```bash
-docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend \
-  python manage.py reindex_vault
-```
-
-4. ユーザーを作る（登録画面はない）:
+1. ユーザーを作る（登録画面はない）:
 
 ```bash
 docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend \
   python manage.py createsuperuser
 ```
+
+2. ログインして `/settings/vault` を開き、「Deploy Key を生成」する
+3. 表示された公開鍵を vault リポジトリ → Settings → Deploy keys に **Allow write access** で登録する
+4. リポジトリ URL（SSH 形式）と branch を保存し、「接続テスト」が `connected` になることを確認する
+5. 初回だけフルインデックスを作る（画面の「同期」でもよい）:
+
+```bash
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend \
+  python manage.py reindex_vault --user you@example.com
+```
+
+### `.env` + `secrets/` 時代からの移行
+
+```bash
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend \
+  python manage.py vault_config_import \
+    --user you@example.com \
+    --repo-url git@github.com:your-name/your-vault.git \
+    --branch main \
+    --deploy-key-file /run/secrets/vault_deploy_key \
+    --adopt-clone /vault-data/repo
+```
+
+`--adopt-clone` が既存の作業ツリーをそのユーザーのディレクトリへ移すので、再インデックスと再 embedding は要らない。
+成功したら compose から `secrets/vault_deploy_key` の mount を外して backend を作り直す。
 
 ## API Documentation
 Once Django is running, access the Swagger UI at:
@@ -313,10 +334,12 @@ docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec 
 ENV=DEV
 ANTHROPIC_API_KEY=...         # 回答生成
 OPENAI_API_KEY=...            # embedding（空ならキーワード検索のみ）
-FIELD_ENCRYPTION_KEY=...      # Fernet key（MFA secret 暗号化）
-VAULT_REPO_URL=git@github.com:your-name/your-vault.git
-VAULT_BRANCH=main             # 開発中は専用 branch にしてもよい
+FIELD_ENCRYPTION_KEY=...      # Fernet key（MFA secret と Deploy Key の暗号化）
 ```
+
+vault の接続情報（リポジトリ URL・branch・commit author・Deploy Key）は `.env` に**書かない**。
+画面で設定して DB（`vault.VaultConfig`）に入る。サーバ側の vault 関連設定は
+`VAULT_DATA_DIR`（clone・鍵・ロックを置く親ディレクトリ）だけで、compose が `/vault-data` を渡す。
 
 ## Frontend Coding Rules
 - frontend を変更する前に `vault-web-core/frontend-sveltekit/CODING_POLICY.md` を確認すること。
@@ -360,4 +383,5 @@ docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec 
 docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend python -m pytest accounts/tests/ -v
 ```
 
-git 操作のテストは、`tmp_path` に bare リポジトリを作って `VAULT_REPO_URL` に指定する（GitHub には出ない）。Anthropic / OpenAI はモックする。
+git 操作のテストは、`tmp_path` に bare リポジトリを作って `VaultConfig.repo_url` に ORM 直接で指定する（GitHub には出ない）。Anthropic / OpenAI はモックする。
+マルチテナントの分離（他ユーザーのノート・設定・鍵が見えないこと）は `vault/tests/test_multitenancy.py` で担保する。

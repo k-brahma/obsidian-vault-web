@@ -1,7 +1,11 @@
 """vault テスト共通の fixture。
 
 GitHub には一切触れず、``tmp_path`` に作った bare リポジトリを
-``VAULT_REPO_URL`` に指定して git 操作を検証する。テストデータはすべて架空。
+``VaultConfig.repo_url`` に指定して git 操作を検証する。テストデータはすべて架空。
+
+``repo_url`` にローカルパスを入れられるのは **ORM から直接作るから**で、
+API 経由（``PUT /config/``）では :func:`vault.validators.validate_repo_url` が
+SSH 形式以外を弾く。検証そのものは ``test_multitenancy.py`` で確認する。
 """
 
 import subprocess
@@ -10,7 +14,8 @@ import pytest
 from django.contrib.auth import get_user_model
 
 from accounts.auth import get_tokens_for_user
-from vault.services import get_vault_service, reset_vault_service
+from vault.models import VaultConfig
+from vault.services import VaultService
 
 User = get_user_model()
 
@@ -33,6 +38,12 @@ SEED_NOTES = {
     '40_Knowledge/data.txt': 'not markdown\n',
 }
 
+#: テストで使う blob URL テンプレート（GitHub には出ない）。
+TEST_BLOB_URL = 'https://github.com/example/vault/blob/{branch}/{path}?plain=1'
+
+#: 既定の除外ディレクトリ（settings ではなく config が持つようになった）。
+TEST_EXCLUDE_DIRS = ['scripts', 'tmp', 'logs', 'config', 'templates']
+
 
 def _git(args, cwd):
     """テスト用の git 実行ヘルパー（失敗したら即座に落とす）。"""
@@ -43,20 +54,23 @@ def _git(args, cwd):
     return result
 
 
-@pytest.fixture
-def bare_repo(tmp_path):
-    """架空のノートを 1 commit 積んだ bare リポジトリを作って返す。"""
-    bare = tmp_path / 'origin.git'
+def make_bare_repo(root, name: str = 'origin.git', notes=None):
+    """架空のノートを 1 commit 積んだ bare リポジトリを作って返す。
+
+    ユーザーごとに別のリモートを用意したい隔離テストからも使うため、
+    置き場所と中身を引数で差し替えられるようにしている。
+    """
+    bare = root / name
     bare.mkdir()
     _git(['init', '--bare', '--initial-branch=main', '.'], cwd=bare)
 
-    seed = tmp_path / 'seed'
+    seed = root / f'seed-{name}'
     seed.mkdir()
     _git(['init', '--initial-branch=main', '.'], cwd=seed)
     _git(['config', 'user.email', 'seed@example.com'], cwd=seed)
     _git(['config', 'user.name', 'Seed'], cwd=seed)
 
-    for rel_path, content in SEED_NOTES.items():
+    for rel_path, content in (notes or SEED_NOTES).items():
         target = seed / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding='utf-8', newline='\n')
@@ -68,39 +82,40 @@ def bare_repo(tmp_path):
     return bare
 
 
-@pytest.fixture
-def vault_settings(settings, tmp_path, bare_repo, db):
-    """vault の設定をローカル bare リポジトリ向けに差し替える。
+def make_vault_config(user, repo_url, **overrides) -> VaultConfig:
+    """テスト用の :class:`~vault.models.VaultConfig` を ORM 直接で作る。
 
-    ``VAULT_SSH_KEY_PATH`` を空にすることで ``GIT_SSH_COMMAND`` を付けず、
-    ローカルパスの clone がそのまま動くようにする。``list_tree`` などが
-    インデックスを引くため DB も有効にしておく。
+    ``clean()`` を通さないため、ローカルパスの ``repo_url`` をそのまま入れられる。
     """
-    settings.VAULT_REPO_URL = str(bare_repo)
-    settings.VAULT_BRANCH = 'main'
-    settings.VAULT_CLONE_DIR = str(tmp_path / 'work' / 'repo')
-    settings.VAULT_SSH_KEY_PATH = ''
-    settings.VAULT_INBOX_DIR = '00_Inbox'
-    settings.VAULT_INDEX_EXCLUDE_DIRS = ['scripts', 'tmp', 'logs', 'config', 'templates']
-    settings.VAULT_GITHUB_BLOB_URL = 'https://github.com/example/vault/blob/{branch}/{path}?plain=1'
-    settings.VAULT_GIT_AUTHOR_NAME = 'vault-web-test'
-    settings.VAULT_GIT_AUTHOR_EMAIL = 'vault-web-test@example.com'
+    defaults = {
+        'repo_url': str(repo_url),
+        'branch': 'main',
+        'git_author_name': 'vault-web-test',
+        'git_author_email': 'vault-web-test@example.com',
+        'inbox_dir': '00_Inbox',
+        'index_exclude_dirs': list(TEST_EXCLUDE_DIRS),
+        'github_blob_url': TEST_BLOB_URL,
+    }
+    defaults.update(overrides)
+    return VaultConfig.objects.create(user=user, **defaults)
+
+
+@pytest.fixture
+def bare_repo(tmp_path):
+    """架空のノートを 1 commit 積んだ bare リポジトリ。"""
+    return make_bare_repo(tmp_path)
+
+
+@pytest.fixture
+def vault_env(settings, tmp_path):
+    """clone・鍵・ロックの置き場所をテスト専用ディレクトリに向ける。
+
+    ``VAULT_DATA_DIR`` 配下にユーザー ID ごとのディレクトリが掘られる。
+    embedding は既定で無効（OpenAI を呼ばない）。
+    """
+    settings.VAULT_DATA_DIR = str(tmp_path / 'vault-data')
     settings.OPENAI_API_KEY = ''
-    reset_vault_service()
-    yield settings
-    reset_vault_service()
-
-
-@pytest.fixture
-def service(vault_settings):
-    """clone 済みの :class:`~vault.services.VaultService`。
-
-    ``vault_settings`` を先に効かせてから生成する必要があるため、``reset`` 済みの
-    シングルトンをここで取り直している。
-    """
-    svc = get_vault_service()
-    svc.ensure_repo()
-    return svc
+    return settings
 
 
 @pytest.fixture
@@ -115,6 +130,48 @@ def user(db):
 
 
 @pytest.fixture
+def other_user(db):
+    """隔離の検証に使う 2 人目のユーザー。"""
+    return User.objects.create_user(
+        email='vault-other@example.com',
+        password='testpass123',
+        full_name='Other User',
+        email_verified=True,
+    )
+
+
+@pytest.fixture
+def vault_config(user, bare_repo, vault_env):
+    """1 人目のユーザーの vault 設定（ローカル bare リポジトリを指す）。"""
+    return make_vault_config(user, bare_repo)
+
+
+@pytest.fixture
+def service(vault_config):
+    """clone 済みの :class:`~vault.services.VaultService`。"""
+    svc = VaultService(vault_config)
+    svc.ensure_repo()
+    return svc
+
+
+@pytest.fixture
+def indexing_service(user, vault_env):
+    """git に触らない検索テスト用のサービス（clone しない）。
+
+    検索はインデックス（DB）だけを見るので、リモートも作業ツリーも要らない。
+    ``github_url`` の組み立てに ``VaultConfig`` が必要なのでサービスは作る。
+    """
+    config = make_vault_config(user, 'git@example.com:owner/vault.git')
+    return VaultService(config)
+
+
+@pytest.fixture
 def auth_headers(user):
     """``Authorization: Bearer <access>`` ヘッダ（Django test client 用）。"""
     return {'HTTP_AUTHORIZATION': f'Bearer {get_tokens_for_user(user)["access"]}'}
+
+
+@pytest.fixture
+def other_auth_headers(other_user):
+    """2 人目のユーザーの Authorization ヘッダ。"""
+    return {'HTTP_AUTHORIZATION': f'Bearer {get_tokens_for_user(other_user)["access"]}'}

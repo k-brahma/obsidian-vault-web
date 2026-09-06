@@ -14,7 +14,7 @@ from django.utils import timezone
 
 from .embeddings import embed_texts, embedding_enabled
 from .models import Note, NoteChunk, SyncState
-from .services import VaultBusyError, get_vault_service
+from .services import VaultBusyError
 
 logger = logging.getLogger('vault')
 
@@ -123,9 +123,10 @@ def extract_wikilinks(body: str) -> list[str]:
 
 
 @transaction.atomic
-def _upsert_note(path: str, data: dict) -> Note:
+def _upsert_note(user, path: str, data: dict) -> Note:
     """ノート本体とチャンクを作り直す（embedding は後段でまとめて入れる）。"""
     note, _ = Note.objects.update_or_create(
+        user=user,
         path=path,
         defaults={
             'title': data['title'],
@@ -174,20 +175,24 @@ def _embed_pending(note_ids: list[int]) -> int:
     return len(updated)
 
 
-def index_paths(paths, *, embed: bool = True) -> dict:
-    """指定パスを読み込んでインデックスを更新する。
+def index_paths(service, paths, *, embed: bool = True) -> dict:
+    """指定パスを読み込んで、そのユーザーのインデックスを更新する。
 
     ``content_hash`` が既存の ``Note`` と同じものはチャンク再生成も embedding も
     せずスキップする（差分同期を安価にするため）。読めなくなったパスは
     ``Note`` ごと削除する。
 
+    :param service: 対象ユーザーの :class:`~vault.services.VaultService`。
+        ``Note`` の絞り込みはすべて ``service.user`` で行う。
     :param paths: vault ルートからの相対パスの列。
     :param embed: ``False`` なら embedding を作らない（``--no-embed``）。
     :return: ``{'indexed': int, 'skipped': int, 'removed': int, 'embedded_chunks': int}``
     """
-    service = get_vault_service()
+    user = service.user
     paths = list(paths)
-    existing = dict(Note.objects.filter(path__in=paths).values_list('path', 'content_hash'))
+    existing = dict(
+        Note.objects.filter(user=user, path__in=paths).values_list('path', 'content_hash')
+    )
 
     indexed = 0
     skipped = 0
@@ -199,7 +204,7 @@ def index_paths(paths, *, embed: bool = True) -> dict:
             data = service.read_note(path)
         except (FileNotFoundError, OSError):
             # git 上は変更扱いでも実体が消えている（削除・除外への移動）
-            removed += remove_paths([path])
+            removed += remove_paths(user, [path])
             continue
         except Exception:
             logger.warning('failed to read note during indexing (path=%s)', path)
@@ -209,7 +214,7 @@ def index_paths(paths, *, embed: bool = True) -> dict:
             skipped += 1
             continue
 
-        note = _upsert_note(path, data)
+        note = _upsert_note(user, path, data)
         touched_note_ids.append(note.id)
         indexed += 1
 
@@ -222,8 +227,8 @@ def index_paths(paths, *, embed: bool = True) -> dict:
     }
 
 
-def remove_paths(paths) -> int:
-    """インデックスからノートを削除する。
+def remove_paths(user, paths) -> int:
+    """そのユーザーのインデックスからノートを削除する。
 
     チャンクは cascade で消えるため、戻り値は ``Note`` の削除件数だけを数える
     （``delete()`` の第 1 要素は関連行を含む合計で、API の ``removed`` とは意味が
@@ -234,71 +239,74 @@ def remove_paths(paths) -> int:
     paths = list(paths)
     if not paths:
         return 0
-    _, per_model = Note.objects.filter(path__in=paths).delete()
+    _, per_model = Note.objects.filter(user=user, path__in=paths).delete()
     return per_model.get('vault.Note', 0)
 
 
-def full_reindex(*, embed: bool = True) -> dict:
-    """vault 全体を走査してインデックスを作り直す。
+def full_reindex(service, *, embed: bool = True) -> dict:
+    """そのユーザーの vault 全体を走査してインデックスを作り直す。
 
     vault から消えたノートも取り除くため、初回構築と整合性回復の両方に使える。
     """
-    service = get_vault_service()
+    user = service.user
     paths = list(service.iter_note_paths())
-    result = index_paths(paths, embed=embed)
+    result = index_paths(service, paths, embed=embed)
 
-    stale = list(Note.objects.exclude(path__in=paths).values_list('path', flat=True))
-    result['removed'] += remove_paths(stale)
+    stale = list(
+        Note.objects.filter(user=user).exclude(path__in=paths).values_list('path', flat=True)
+    )
+    result['removed'] += remove_paths(user, stale)
 
-    state = SyncState.load()
+    state = SyncState.load(user)
     state.last_indexed_at = timezone.now()
     state.save()
     return result
 
 
-def incremental_reindex(changed_paths, removed_paths, *, embed: bool = True) -> dict:
+def incremental_reindex(service, changed_paths, removed_paths, *, embed: bool = True) -> dict:
     """変更・削除されたパスだけを反映する。"""
-    result = index_paths(changed_paths, embed=embed)
-    result['removed'] += remove_paths(removed_paths)
+    result = index_paths(service, changed_paths, embed=embed)
+    result['removed'] += remove_paths(service.user, removed_paths)
 
-    state = SyncState.load()
+    state = SyncState.load(service.user)
     state.last_indexed_at = timezone.now()
     state.save()
     return result
 
 
-def sync_and_index(*, embed: bool = True) -> dict:
+def sync_and_index(service, *, embed: bool = True) -> dict:
     """git から取り込み、差分だけ再インデックスして状態を更新する。
 
     sync と capture は同時に 1 本だけ動かす（ロックを取れなければ
-    :class:`~vault.services.VaultBusyError`）。ローカルに未 push の commit が
+    :class:`~vault.services.VaultBusyError`）。ロックはユーザー専用なので、
+    他の利用者の同期を待たされることはない。ローカルに未 push の commit が
     残っていれば、ここで push を再試行する。
 
     :return: API_CONTRACT §1 の ``POST /api/vault/sync/`` 応答に対応する dict。
-    :raises VaultBusyError: 別の sync / capture が実行中の場合。
+    :raises VaultBusyError: 同じユーザーの sync / capture が実行中の場合。
     """
     started = time.monotonic()
-    service = get_vault_service()
+    user = service.user
 
     with service.lock():
         service.ensure_repo()
         pull_result = service.pull()
         service.push_if_ahead()
 
-        state = SyncState.load()
+        state = SyncState.load(user)
         before = pull_result['before'] if state.head_commit else None
 
         if not before:
-            result = full_reindex(embed=embed)
+            result = full_reindex(service, embed=embed)
             changed_count = result['indexed'] + result['skipped']
         else:
             changed, removed = service.changed_md_paths(before, pull_result['after'])
-            result = incremental_reindex(changed, removed, embed=embed)
+            result = incremental_reindex(service, changed, removed, embed=embed)
             changed_count = len(changed) + len(removed)
 
         head_commit, head_committed_at = service.head_info()
         now = timezone.now()
-        state = SyncState.load()
+        state = SyncState.load(user)
         state.head_commit = head_commit
         state.head_committed_at = head_committed_at
         state.last_synced_at = now

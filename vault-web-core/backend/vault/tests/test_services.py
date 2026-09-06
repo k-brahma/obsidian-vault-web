@@ -1,4 +1,8 @@
-"""``VaultService`` のパス検証・読み出し・ツリー・Inbox 追加を検証する。"""
+"""``VaultService`` のパス検証・読み出し・ツリー・Inbox 追加を検証する。
+
+鍵と clone は ``VaultConfig`` が指すユーザー専用ディレクトリに置かれるため、
+SSH 周りのテストは DB に保存した鍵から書き出されることを確認する。
+"""
 
 import stat
 import subprocess
@@ -6,14 +10,21 @@ import subprocess
 import pytest
 from django.utils import timezone
 
+from vault.models import ChatThread, Note, NoteChunk, SyncState
 from vault.services import (
     VaultBusyError,
+    VaultNotConfiguredError,
     VaultPathError,
     VaultPushError,
+    VaultService,
     decode_note_bytes,
+    generate_deploy_key,
     get_vault_service,
-    reset_vault_service,
+    reset_data,
+    ssh_fingerprint,
 )
+from vault.tests.conftest import make_vault_config
+from vault.validators import VaultConfigError
 
 
 def _bare_file_list(bare_repo) -> list[str]:
@@ -302,70 +313,64 @@ class TestVaultServiceChangedMdPaths:
 
 
 class TestVaultServiceEnsureRepo:
-    def test_clones_once_then_reuses(self, vault_settings):
+    def test_clones_once_then_reuses(self, vault_config):
         """初回だけ clone し、2 回目は何もしないことを確認する。"""
-        service = get_vault_service()
+        service = VaultService(vault_config)
 
         assert service.ensure_repo() is True
         assert service.ensure_repo() is False
 
 
 class TestVaultServicePrepareSshCommand:
-    def test_returns_none_without_a_key(self, vault_settings):
-        """鍵が設定されていなければ GIT_SSH_COMMAND を付けないことを確認する。"""
-        service = get_vault_service()
+    def test_returns_none_without_a_key(self, vault_config):
+        """鍵が保存されていなければ GIT_SSH_COMMAND を付けないことを確認する。"""
+        service = VaultService(vault_config)
 
         assert service._prepare_ssh_command() is None
         assert 'GIT_SSH_COMMAND' not in service._git_env()
 
-    def test_copies_key_and_tightens_permissions(self, vault_settings, tmp_path):
-        """read-only の鍵を作業領域へコピーし 0600 にすることを確認する。
+    def test_writes_key_from_the_database_with_tight_permissions(self, vault_config):
+        """DB の鍵をユーザー専用ディレクトリへ 0600 で書き出すことを確認する。
 
-        ホスト由来のマウントは 0644 になり ssh が拒否するため、コピー側の
-        パーミッションを落とす必要がある。
+        ssh は緩いパーミッションの鍵を「too open」として拒否するため、
+        書き出し側で必ず 0600 に落とす必要がある。
         """
-        key = tmp_path / 'deploy_key'
-        key.write_text('PRIVATE KEY PLACEHOLDER\n', encoding='utf-8')
-        key.chmod(0o644)
-        vault_settings.VAULT_SSH_KEY_PATH = str(key)
-        reset_vault_service()
-        service = get_vault_service()
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        service = VaultService(vault_config)
 
         command = service._prepare_ssh_command()
 
-        copied = service.work_root / 'ssh' / 'id_key'
-        assert copied.is_file()
-        assert stat.S_IMODE(copied.stat().st_mode) == 0o600
-        assert f'-i {copied}' in command
+        written = vault_config.ssh_dir / 'id_key'
+        assert written.is_file()
+        assert stat.S_IMODE(written.stat().st_mode) == 0o600
+        assert 'BEGIN OPENSSH PRIVATE KEY' in written.read_text(encoding='utf-8')
+        assert f'-i {written}' in command
         assert 'IdentitiesOnly=yes' in command
         assert 'StrictHostKeyChecking=accept-new' in command
-        assert str(service.work_root / 'ssh' / 'known_hosts') in command
+        assert str(vault_config.ssh_dir / 'known_hosts') in command
 
-    def test_key_is_prepared_only_once(self, vault_settings, tmp_path):
-        """2 回目以降はコピーし直さずキャッシュを返すことを確認する。"""
-        key = tmp_path / 'deploy_key'
-        key.write_text('FIRST\n', encoding='utf-8')
-        vault_settings.VAULT_SSH_KEY_PATH = str(key)
-        reset_vault_service()
-        service = get_vault_service()
-        service._prepare_ssh_command()
+    def test_rewrites_the_key_only_when_the_content_changes(self, vault_config):
+        """内容が同じなら書き直さず、変わったら反映することを確認する。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        key_path = vault_config.ssh_dir / 'id_key'
+        VaultService(vault_config)._prepare_ssh_command()
+        first_mtime = key_path.stat().st_mtime_ns
+        first_content = key_path.read_text(encoding='utf-8')
 
-        key.write_text('SECOND\n', encoding='utf-8')
-        service._prepare_ssh_command()
+        VaultService(vault_config)._prepare_ssh_command()
+        assert key_path.stat().st_mtime_ns == first_mtime
 
-        copied = service.work_root / 'ssh' / 'id_key'
-        assert copied.read_text(encoding='utf-8') == 'FIRST\n'
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        VaultService(vault_config)._prepare_ssh_command()
 
-    def test_missing_key_file_is_ignored(self, vault_settings):
-        """設定されたパスにファイルが無ければ鍵なしとして扱うことを確認する。"""
-        vault_settings.VAULT_SSH_KEY_PATH = '/nonexistent/deploy_key'
-        reset_vault_service()
+        assert key_path.read_text(encoding='utf-8') != first_content
 
-        assert get_vault_service()._prepare_ssh_command() is None
-
-    def test_env_includes_commit_identity(self, vault_settings):
+    def test_env_includes_commit_identity(self, vault_config):
         """commit 用の env に author / committer を入れることを確認する。"""
-        env = get_vault_service()._git_env(for_commit=True)
+        env = VaultService(vault_config)._git_env(for_commit=True)
 
         assert env['GIT_AUTHOR_NAME'] == 'vault-web-test'
         assert env['GIT_COMMITTER_EMAIL'] == 'vault-web-test@example.com'
@@ -373,17 +378,128 @@ class TestVaultServicePrepareSshCommand:
 
 
 class TestVaultServiceGetVaultService:
-    def test_returns_the_same_instance(self, vault_settings):
-        """シングルトンとして同じインスタンスを返すことを確認する。"""
-        assert get_vault_service() is get_vault_service()
+    def test_builds_a_service_for_the_user(self, vault_config, user):
+        """設定があればそのユーザー用のサービスを返すことを確認する。"""
+        service = get_vault_service(user)
 
-    def test_reset_creates_a_new_instance(self, vault_settings):
-        """reset 後は設定を読み直した新しいインスタンスになることを確認する。"""
-        first = get_vault_service()
+        assert service.user == user
+        assert service.clone_dir == vault_config.clone_dir
 
-        reset_vault_service()
+    def test_raises_when_the_user_has_no_config(self, user, vault_env):
+        """設定が無いユーザーでは VaultNotConfiguredError になることを確認する。"""
+        with pytest.raises(VaultNotConfiguredError):
+            get_vault_service(user)
 
-        assert get_vault_service() is not first
+    def test_raises_when_repo_url_is_empty(self, user, vault_env):
+        """repo_url が空なら未設定として扱うことを確認する。"""
+        make_vault_config(user, '')
+
+        with pytest.raises(VaultNotConfiguredError):
+            get_vault_service(user)
+
+
+class TestVaultServiceTestConnection:
+    def test_reports_connected_and_branch_found(self, vault_config):
+        """到達できる bare リポジトリでは ok / branch_found が真になることを確認する。"""
+        result = VaultService(vault_config).test_connection()
+
+        assert result == {'ok': True, 'message': 'connected', 'branch_found': True}
+
+    def test_reports_missing_branch(self, vault_config):
+        """リモートに無い branch では branch_found が偽になることを確認する。"""
+        vault_config.branch = 'no-such-branch'
+
+        result = VaultService(vault_config).test_connection()
+
+        assert result['ok'] is True
+        assert result['branch_found'] is False
+
+    def test_unreachable_remote_returns_a_canned_message(self, vault_config, tmp_path):
+        """到達できないリモートでは定型文だけを返すことを確認する。
+
+        git の生出力（鍵のパスなどを含みうる）を message に載せない。
+        """
+        vault_config.repo_url = str(tmp_path / 'missing.git')
+
+        result = VaultService(vault_config).test_connection()
+
+        assert result['ok'] is False
+        assert result['message'] in {'repository not found', 'error', 'authentication failed'}
+        assert str(tmp_path) not in result['message']
+
+    def test_requires_repo_url(self, vault_config):
+        """repo_url が空なら VaultConfigError になることを確認する。"""
+        vault_config.repo_url = ''
+
+        with pytest.raises(VaultConfigError):
+            VaultService(vault_config).test_connection()
+
+
+class TestVaultServiceGenerateDeployKey:
+    def test_stores_an_ed25519_pair_and_fingerprint(self, vault_config, user):
+        """ed25519 の鍵ペアと fingerprint を保存することを確認する。"""
+        result = generate_deploy_key(vault_config)
+
+        assert result['deploy_key_public'].startswith('ssh-ed25519 ')
+        assert result['deploy_key_public'].endswith(f'vault-web ({user.email})')
+        assert result['deploy_key_fingerprint'].startswith('SHA256:')
+        assert not result['deploy_key_fingerprint'].endswith('=')
+        assert vault_config.has_deploy_key is True
+
+    def test_private_key_is_stored_encrypted(self, vault_config):
+        """秘密鍵が平文で保存されないことを確認する。"""
+        generate_deploy_key(vault_config)
+
+        stored = vault_config.deploy_key_private_encrypted
+        assert 'BEGIN OPENSSH PRIVATE KEY' not in stored
+        assert 'BEGIN OPENSSH PRIVATE KEY' in vault_config.get_deploy_key_private()
+
+    def test_regenerating_replaces_the_previous_key(self, vault_config):
+        """作り直すと以前の鍵を置き換えることを確認する。"""
+        first = generate_deploy_key(vault_config)['deploy_key_fingerprint']
+
+        second = generate_deploy_key(vault_config)['deploy_key_fingerprint']
+
+        assert first != second
+
+
+class TestSshFingerprint:
+    def test_matches_the_openssh_format(self):
+        """SHA256: 付き・末尾のパディング無しで返すことを確認する。"""
+        public_raw = (
+            'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMBmWWjXKPGqTgTZQpEbYcNmv7XG5wZlOEyDXCpCPzcM'
+        )
+
+        fingerprint = ssh_fingerprint(public_raw)
+
+        assert fingerprint.startswith('SHA256:')
+        assert '=' not in fingerprint
+
+
+class TestVaultServiceResetData:
+    def test_removes_clone_index_and_keys_but_keeps_chat(self, service, vault_config, user):
+        """clone・鍵・索引を消し、チャット履歴は残すことを確認する。"""
+        generate_deploy_key(vault_config)
+        vault_config.save()
+        VaultService(vault_config)._prepare_ssh_command()
+        note = Note.objects.create(user=user, path='a.md', title='A', content_hash='1')
+        NoteChunk.objects.create(note=note, ordinal=0, content='x')
+        SyncState.load(user)
+        thread = ChatThread.objects.create(user=user, title='残る')
+
+        result = reset_data(vault_config)
+
+        assert result['notes'] == 1
+        assert not vault_config.clone_dir.exists()
+        assert not vault_config.ssh_dir.exists()
+        assert Note.objects.filter(user=user).count() == 0
+        assert NoteChunk.objects.count() == 0
+        assert SyncState.objects.filter(user=user).count() == 0
+        assert ChatThread.objects.filter(id=thread.id).exists()
+
+    def test_is_safe_when_nothing_exists(self, vault_config):
+        """clone も索引も無い状態で呼んでも落ちないことを確認する。"""
+        assert reset_data(vault_config) == {'notes': 0, 'sync_states': 0}
 
 
 class TestVaultServiceLock:

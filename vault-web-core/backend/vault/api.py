@@ -1,8 +1,12 @@
 """``/api/vault/`` のエンドポイント（API_CONTRACT.md が正本）。
 
 すべて JWT 認証。git とファイルシステムには必ず ``VaultService`` 経由で触る。
-チャットの SSE は姉妹プロジェクトの ``send_chat_message`` と同じ流儀で、
-``sources`` → ``delta``（複数）→ ``done`` の順にイベントを流す。
+
+**マルチテナント**: すべての読み書きは ``request.auth`` に紐づく。設定が無い
+ユーザーは ``status/`` と ``config/`` 系以外で 409 ``vault not configured`` を
+受け取り、frontend は ``/settings/vault`` へ誘導する。
+
+チャットの SSE は ``sources`` → ``delta``（複数）→ ``done`` の順にイベントを流す。
 """
 
 import json
@@ -26,11 +30,13 @@ from .ai_service import (
 )
 from .embeddings import embedding_enabled
 from .indexer import sync_and_index
-from .models import ChatMessage, ChatThread, Note, NoteChunk, SyncState
+from .models import ChatMessage, ChatThread, Note, NoteChunk, SyncState, VaultConfig
 from .schemas import (
     CaptureInSchema,
     CaptureResultSchema,
     ChatSendSchema,
+    ConnectionTestSchema,
+    DeployKeySchema,
     ErrorSchema,
     NoteDetailSchema,
     ResolveSchema,
@@ -41,14 +47,31 @@ from .schemas import (
     ThreadDetailSchema,
     ThreadSummarySchema,
     TreeSchema,
+    VaultConfigInSchema,
+    VaultConfigSaveResultSchema,
+    VaultConfigSchema,
 )
 from .search import hybrid_search
 from .services import (
     VaultBusyError,
     VaultGitError,
+    VaultNotConfiguredError,
     VaultPathError,
     VaultPushError,
+    VaultService,
+    generate_deploy_key,
+    get_vault_config,
     get_vault_service,
+    reset_data,
+)
+from .validators import (
+    VaultConfigError,
+    default_index_exclude_dirs,
+    validate_branch,
+    validate_exclude_dirs,
+    validate_github_blob_url,
+    validate_inbox_dir,
+    validate_repo_url,
 )
 
 logger = logging.getLogger('vault')
@@ -62,42 +85,66 @@ TITLE_FROM_MESSAGE_CHARS = 40
 DEFAULT_SEARCH_LIMIT = 20
 MAX_SEARCH_LIMIT = 50
 
+#: 設定が無いユーザーへ返す定型メッセージ（frontend が 409 で分岐する）。
+NOT_CONFIGURED_DETAIL = 'vault not configured'
+
+
+def require_service(request) -> VaultService:
+    """ログイン中ユーザーの :class:`VaultService` を返す。無ければ 409。
+
+    §1〜§5 の入口をここ 1 本に集約し、設定の有無の判定を各エンドポイントに
+    散らさないための helper。
+    """
+    try:
+        return get_vault_service(request.auth)
+    except VaultNotConfiguredError:
+        raise HttpError(409, NOT_CONFIGURED_DETAIL) from None
+
 
 # ---------------------------------------------------------------------------
 # 状態
 # ---------------------------------------------------------------------------
 @router.get('/status/', response=StatusSchema)
 def get_status(request):
-    """同期状態とインデックス件数を返す。"""
-    service = get_vault_service()
-    state = SyncState.load()
+    """同期状態とインデックス件数を返す。
+
+    設定が無くても 409 にはせず ``configured: false`` で返す（契約 §1）。
+    """
+    config = get_vault_config(request.auth)
+    if config is None or not config.repo_url:
+        return {'configured': False}
+
+    service = VaultService(config)
+    state = SyncState.objects.filter(user=request.auth).first()
     return {
         'branch': service.branch,
-        'head_commit': state.head_commit or None,
-        'head_committed_at': state.head_committed_at,
-        'last_synced_at': state.last_synced_at,
-        'last_indexed_at': state.last_indexed_at,
-        'note_count': Note.objects.count(),
-        'chunk_count': NoteChunk.objects.count(),
+        'head_commit': (state.head_commit or None) if state else None,
+        'head_committed_at': state.head_committed_at if state else None,
+        'last_synced_at': state.last_synced_at if state else None,
+        'last_indexed_at': state.last_indexed_at if state else None,
+        'note_count': Note.objects.filter(user=request.auth).count(),
+        'chunk_count': NoteChunk.objects.filter(note__user=request.auth).count(),
         'embedding_enabled': embedding_enabled(),
-        'github_repo_url': github_repo_url(),
+        'github_repo_url': github_repo_url(service),
+        'configured': True,
     }
 
 
-def github_repo_url() -> str:
+def github_repo_url(service: VaultService) -> str:
     """ノート URL テンプレートからリポジトリのトップ URL を導く。
 
-    設定を二重に持たないため ``VAULT_GITHUB_BLOB_URL`` から機械的に切り出す。
+    設定を二重に持たないため blob URL から機械的に切り出す。GitHub 以外
+    （テンプレートが空）なら空文字。
     """
-    blob_url = get_vault_service().github_url('')
-    return blob_url.split('/blob/')[0]
+    return service.github_url('').split('/blob/')[0]
 
 
 @router.post('/sync/', response={200: SyncResultSchema, 409: ErrorSchema, 502: ErrorSchema})
 def sync_vault(request):
     """リモートの変更を取り込み、差分だけ再インデックスする。"""
+    service = require_service(request)
     try:
-        return Status(200, sync_and_index())
+        return Status(200, sync_and_index(service))
     except VaultBusyError:
         raise HttpError(409, 'sync already running') from None
     except VaultGitError as exc:
@@ -108,16 +155,19 @@ def sync_vault(request):
 # ---------------------------------------------------------------------------
 # ツリーと閲覧
 # ---------------------------------------------------------------------------
-@router.get('/tree/', response=TreeSchema)
+@router.get('/tree/', response={200: TreeSchema, 409: ErrorSchema})
 def get_tree(request):
     """vault の ``.md`` を含むディレクトリツリーを返す。"""
-    return get_vault_service().list_tree()
+    return Status(200, require_service(request).list_tree())
 
 
-@router.get('/notes/', response={200: NoteDetailSchema, 400: ErrorSchema, 404: ErrorSchema})
+@router.get(
+    '/notes/',
+    response={200: NoteDetailSchema, 400: ErrorSchema, 404: ErrorSchema, 409: ErrorSchema},
+)
 def get_note(request, path: str):
     """ノート 1 件の本文と被リンクを返す。"""
-    service = get_vault_service()
+    service = require_service(request)
     try:
         data = service.read_note(path)
     except VaultPathError as exc:
@@ -125,15 +175,16 @@ def get_note(request, path: str):
     except FileNotFoundError:
         raise HttpError(404, 'note not found') from None
 
-    data['backlinks'] = find_backlinks(data['path'], data['title'])
+    data['backlinks'] = find_backlinks(request.auth, data['path'], data['title'])
     return Status(200, data)
 
 
-def find_backlinks(path: str, title: str) -> list[dict]:
+def find_backlinks(user, path: str, title: str) -> list[dict]:
     """このノートを ``[[…]]`` で参照しているノートを探す。
 
     Obsidian の wikilink はノート名（frontmatter の title か、``.md`` を除いた
-    ファイル名）で書かれるため、その両方を候補に照合する。
+    ファイル名）で書かれるため、その両方を候補に照合する。検索範囲は ``user``
+    のノートに限る。
 
     :return: ``{'path': …, 'title': …}`` のリスト（自分自身は除く）。
     """
@@ -148,39 +199,47 @@ def find_backlinks(path: str, title: str) -> list[dict]:
         condition |= Q(wikilinks__contains=[name])
 
     return list(
-        Note.objects.filter(condition).exclude(path=path).order_by('path').values('path', 'title')
+        Note.objects.filter(user=user)
+        .filter(condition)
+        .exclude(path=path)
+        .order_by('path')
+        .values('path', 'title')
     )
 
 
-@router.get('/resolve/', response={200: ResolveSchema, 400: ErrorSchema, 404: ErrorSchema})
+@router.get(
+    '/resolve/', response={200: ResolveSchema, 400: ErrorSchema, 404: ErrorSchema, 409: ErrorSchema}
+)
 def resolve_wikilink(request, name: str):
     """``[[ノート名]]`` を実際のパスへ解決する。"""
+    require_service(request)
     cleaned = (name or '').split('|', 1)[0].split('#', 1)[0].strip()
     if not cleaned:
         raise HttpError(400, 'name is required')
 
-    note = resolve_note(cleaned)
+    note = resolve_note(request.auth, cleaned)
     if note is None:
         raise HttpError(404, 'note not found')
     return Status(200, {'path': note.path, 'title': note.title})
 
 
-def resolve_note(name: str) -> Note | None:
+def resolve_note(user, name: str) -> Note | None:
     """タイトル完全一致 → ファイル名一致の順で 1 件に絞る。
 
     同名が複数あるときは Obsidian と同じく最も浅いパスを選ぶ。大文字小文字は
-    区別しない。
+    区別しない。対象は ``user`` のノートだけ。
 
     :return: 見つかった :class:`~vault.models.Note`。無ければ ``None``。
     """
-    by_title = list(Note.objects.filter(title__iexact=name))
+    owned = Note.objects.filter(user=user)
+    by_title = list(owned.filter(title__iexact=name))
     if by_title:
         return min(by_title, key=lambda n: (n.path.count('/'), n.path))
 
     lowered = f'{name.lower()}.md'
     by_filename = [
         note
-        for note in Note.objects.filter(path__iendswith=f'{name}.md')
+        for note in owned.filter(path__iendswith=f'{name}.md')
         if note.path.rsplit('/', 1)[-1].lower() == lowered
     ]
     if by_filename:
@@ -191,14 +250,15 @@ def resolve_note(name: str) -> Note | None:
 # ---------------------------------------------------------------------------
 # 検索
 # ---------------------------------------------------------------------------
-@router.get('/search/', response={200: SearchResponseSchema, 400: ErrorSchema})
+@router.get('/search/', response={200: SearchResponseSchema, 400: ErrorSchema, 409: ErrorSchema})
 def search_notes(request, q: str, limit: int = DEFAULT_SEARCH_LIMIT):
     """キーワード + 意味検索（RRF 融合）の結果を返す。"""
+    service = require_service(request)
     if not q or not q.strip():
         raise HttpError(400, 'q is required')
 
     limit = max(1, min(limit, MAX_SEARCH_LIMIT))
-    results = hybrid_search(q, limit=limit)
+    results = hybrid_search(service, q, limit=limit)
     # content はプロンプト用の内部フィールドなので API には出さない
     for item in results:
         item.pop('content', None)
@@ -213,8 +273,8 @@ def search_notes(request, q: str, limit: int = DEFAULT_SEARCH_LIMIT):
     response={201: CaptureResultSchema, 409: ErrorSchema, 502: ErrorSchema},
 )
 def capture_note(request, payload: CaptureInSchema):
-    """``00_Inbox/`` に新規ノートを作り、commit・push する。"""
-    service = get_vault_service()
+    """Inbox に新規ノートを作り、commit・push する。"""
+    service = require_service(request)
     try:
         with service.lock():
             service.ensure_repo()
@@ -294,6 +354,7 @@ def send_chat_message(request, thread_id: int, payload: ChatSendSchema):
     - ``data: {"error": "..."}`` … 失敗
     """
     thread = get_object_or_404(ChatThread, id=thread_id, user=request.auth)
+    service = require_service(request)
 
     question = payload.message
     ChatMessage.objects.create(thread=thread, role=ChatMessage.ROLE_USER, content=question)
@@ -306,7 +367,7 @@ def send_chat_message(request, thread_id: int, payload: ChatSendSchema):
 
     def event_stream():
         try:
-            sources = retrieve_sources(question)
+            sources = retrieve_sources(service, question)
         except Exception:
             logger.exception('source retrieval failed (thread=%s)', thread.id)
             sources = []
@@ -339,3 +400,145 @@ def send_chat_message(request, thread_id: int, payload: ChatSendSchema):
     response['Cache-Control'] = 'no-cache'
     response['X-Accel-Buffering'] = 'no'  # nginx でのバッファリングを無効化
     return response
+
+
+# ---------------------------------------------------------------------------
+# ユーザーごとの vault 設定（API_CONTRACT §7）
+# ---------------------------------------------------------------------------
+def serialize_config(config: VaultConfig | None) -> dict:
+    """``VaultConfig`` を API_CONTRACT §7 の形にする。
+
+    **秘密鍵は含めない。** 出すのは公開鍵と fingerprint、および clone の有無
+    だけ。設定が無いユーザーには既定値を返す（frontend が初期表示に使う）。
+    """
+    if config is None:
+        return {
+            'configured': False,
+            'repo_url': '',
+            'branch': 'main',
+            'git_author_name': 'vault-web',
+            'git_author_email': 'vault-web@localhost',
+            'inbox_dir': '00_Inbox',
+            'index_exclude_dirs': default_index_exclude_dirs(),
+            'github_blob_url': '',
+            'deploy_key_public': '',
+            'deploy_key_fingerprint': '',
+            'has_deploy_key': False,
+            'clone_present': False,
+            'updated_at': None,
+        }
+
+    return {
+        'configured': bool(config.repo_url),
+        'repo_url': config.repo_url,
+        'branch': config.branch,
+        'git_author_name': config.git_author_name,
+        'git_author_email': config.git_author_email,
+        'inbox_dir': config.inbox_dir,
+        'index_exclude_dirs': list(config.index_exclude_dirs or []),
+        'github_blob_url': config.effective_github_blob_url,
+        'deploy_key_public': config.deploy_key_public,
+        'deploy_key_fingerprint': config.deploy_key_fingerprint,
+        'has_deploy_key': config.has_deploy_key,
+        'clone_present': (config.clone_dir / '.git').exists(),
+        'updated_at': config.updated_at,
+    }
+
+
+@router.get('/config/', response=VaultConfigSchema)
+def get_config(request):
+    """ログイン中ユーザーの vault 設定を返す（秘密鍵は含まない）。"""
+    return serialize_config(get_vault_config(request.auth))
+
+
+@router.put('/config/', response={200: VaultConfigSaveResultSchema, 400: ErrorSchema})
+def put_config(request, payload: VaultConfigInSchema):
+    """設定を作成 / 更新する。
+
+    ``repo_url`` か ``branch`` が変わったら、索引は旧リポジトリのものになるため
+    clone と ``Note`` / ``NoteChunk`` / ``SyncState`` を捨てる（``reset: true``）。
+    チャット履歴は残す。
+    """
+    try:
+        repo_url = validate_repo_url(payload.repo_url)
+        branch = validate_branch(payload.branch)
+        inbox_dir = validate_inbox_dir(payload.inbox_dir)
+        exclude_dirs = validate_exclude_dirs(payload.index_exclude_dirs)
+        blob_url = validate_github_blob_url(payload.github_blob_url)
+    except VaultConfigError as exc:
+        raise HttpError(400, str(exc)) from None
+
+    config = get_vault_config(request.auth)
+    if config is None:
+        config = VaultConfig(user=request.auth)
+        needs_reset = False
+    else:
+        needs_reset = bool(config.repo_url) and (
+            config.repo_url != repo_url or config.branch != branch
+        )
+
+    if needs_reset:
+        reset_data(config)
+
+    config.repo_url = repo_url
+    config.branch = branch
+    config.git_author_name = (payload.git_author_name or 'vault-web')[:200]
+    config.git_author_email = (payload.git_author_email or 'vault-web@localhost')[:254]
+    config.inbox_dir = inbox_dir
+    config.index_exclude_dirs = exclude_dirs
+    config.github_blob_url = blob_url
+    config.save()
+
+    return Status(200, {**serialize_config(config), 'reset': needs_reset})
+
+
+@router.delete('/config/', response={204: None})
+def delete_config(request):
+    """設定・鍵・clone・索引を削除する（チャット履歴は残す）。"""
+    config = get_vault_config(request.auth)
+    if config is not None:
+        reset_data(config)
+        config.delete()
+    return Status(204, None)
+
+
+@router.post('/config/deploy-key/', response={200: DeployKeySchema})
+def create_deploy_key(request):
+    """新しい ed25519 の Deploy Key を生成して保存する（既存の鍵は置き換え）。
+
+    設定がまだ無ければ既定値の ``VaultConfig`` を作ってから鍵を付ける
+    （``repo_url`` は空のまま）。応答に秘密鍵は含めない。
+    """
+    config = get_vault_config(request.auth)
+    if config is None:
+        config = VaultConfig.objects.create(user=request.auth)
+
+    result = generate_deploy_key(config)
+    config.save(
+        update_fields=[
+            'deploy_key_private_encrypted',
+            'deploy_key_public',
+            'deploy_key_fingerprint',
+            'updated_at',
+        ]
+    )
+    return Status(200, result)
+
+
+@router.post('/config/test/', response={200: ConnectionTestSchema, 400: ErrorSchema})
+def test_config(request):
+    """保存済みの設定と鍵で ``git ls-remote`` を実行して到達確認する。
+
+    失敗しても 200 で ``ok: false`` を返す（``message`` は定型文のみ）。
+    ``repo_url`` か鍵が無い場合だけ 400。
+    """
+    config = get_vault_config(request.auth)
+    if config is None or not config.repo_url:
+        raise HttpError(400, 'repo_url is not configured')
+    if not config.has_deploy_key:
+        raise HttpError(400, 'deploy key is not configured')
+
+    try:
+        return Status(200, VaultService(config).test_connection())
+    except VaultConfigError as exc:
+        raise HttpError(400, str(exc)) from None

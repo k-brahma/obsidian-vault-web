@@ -3,6 +3,9 @@
 検索結果は**ノート単位**に重複排除して返す（同じノートの複数チャンクが
 ヒットしても 1 件）。embedding が無い環境（``OPENAI_API_KEY`` 未設定）でも
 キーワード側だけで結果が返ることを前提にしている。
+
+**どの入口も必ず ``note__user`` で絞る。** 他ユーザーのチャンクが検索結果や
+AI の根拠に混ざらないことは、この 1 点で担保している。
 """
 
 import logging
@@ -14,7 +17,6 @@ from pgvector.django import CosineDistance
 
 from .embeddings import embed_texts
 from .models import NoteChunk
-from .services import get_vault_service
 
 logger = logging.getLogger('vault')
 
@@ -41,9 +43,10 @@ def split_terms(query: str) -> list[str]:
     return [term for term in normalized.split() if term]
 
 
-def keyword_search(q: str, limit: int = 20) -> list[dict]:
+def keyword_search(user, q: str, limit: int = 20) -> list[dict]:
     """本文チャンクとタイトルの部分一致（語ごとの AND）で検索する。
 
+    :param user: 検索対象のユーザー。このユーザーのノートだけを見る。
     :param q: 検索クエリ。空なら空リスト。
     :param limit: 返すノート数の上限。
     :return: ``{'chunk': NoteChunk, 'rank': int}`` のリスト（順位は 0 始まり）。
@@ -52,7 +55,7 @@ def keyword_search(q: str, limit: int = 20) -> list[dict]:
     if not terms:
         return []
 
-    queryset = NoteChunk.objects.select_related('note')
+    queryset = NoteChunk.objects.select_related('note').filter(note__user=user)
     for term in terms:
         queryset = queryset.filter(Q(content__icontains=term) | Q(note__title__icontains=term))
 
@@ -68,12 +71,13 @@ def keyword_search(q: str, limit: int = 20) -> list[dict]:
     return results
 
 
-def semantic_search(q: str, limit: int = 20) -> list[dict]:
+def semantic_search(user, q: str, limit: int = 20) -> list[dict]:
     """埋め込みの cosine 距離で意味検索する。
 
     embedding を作れない（キー未設定・API 失敗）場合や、インデックスに
     embedding 済みチャンクが無い場合は空リストを返す。
 
+    :param user: 検索対象のユーザー。このユーザーのノートだけを見る。
     :return: ``{'chunk': NoteChunk, 'rank': int}`` のリスト。
     """
     if not q or not q.strip():
@@ -85,6 +89,7 @@ def semantic_search(q: str, limit: int = 20) -> list[dict]:
 
     queryset = (
         NoteChunk.objects.select_related('note')
+        .filter(note__user=user)
         .exclude(embedding=None)
         .order_by(CosineDistance('embedding', vectors[0]))[: limit * 3]
     )
@@ -101,11 +106,15 @@ def semantic_search(q: str, limit: int = 20) -> list[dict]:
     return results
 
 
-def hybrid_search(q: str, limit: int = 20) -> list[dict]:
+def hybrid_search(service, q: str, limit: int = 20) -> list[dict]:
     """キーワード検索と意味検索を RRF で融合し、ノート単位で返す。
 
     RRF を使う理由は、キーワードのヒット数と cosine 距離という尺度の違う 2 つを
     正規化なしに合成できるため。``score`` は表示用に最大値 1.0 へ正規化する。
+
+    ``user`` ではなく :class:`~vault.services.VaultService` を受け取るのは、
+    結果に載せる ``github_url`` がそのユーザーの ``VaultConfig``（repo と
+    branch）に依存するため。
 
     :return: 各要素は ``path`` / ``title`` / ``heading`` / ``snippet`` / ``score``
         / ``modified_at`` / ``github_url`` / ``content``（RAG 用）を持つ dict。
@@ -113,8 +122,8 @@ def hybrid_search(q: str, limit: int = 20) -> list[dict]:
     if not q or not q.strip():
         return []
 
-    keyword = keyword_search(q, limit=limit)
-    semantic = semantic_search(q, limit=limit)
+    keyword = keyword_search(service.user, q, limit=limit)
+    semantic = semantic_search(service.user, q, limit=limit)
 
     scores: dict[int, float] = {}
     chunks: dict[int, NoteChunk] = {}
@@ -145,7 +154,7 @@ def hybrid_search(q: str, limit: int = 20) -> list[dict]:
                 'snippet': build_snippet(chunk.content, terms),
                 'score': round(score / top, 4) if top else 0.0,
                 'modified_at': note.modified_at,
-                'github_url': _github_url(note.path),
+                'github_url': service.github_url(note.path),
                 'content': chunk.content,
             }
         )
@@ -182,8 +191,3 @@ def build_snippet(content: str, terms: list[str]) -> str:
     if end < len(text):
         snippet = snippet + '…'
     return snippet
-
-
-def _github_url(path: str) -> str:
-    """検索結果に載せる GitHub URL（``VaultService`` の実装を共有する）。"""
-    return get_vault_service().github_url(path)

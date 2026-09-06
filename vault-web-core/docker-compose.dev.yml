@@ -72,23 +72,18 @@ services:
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-http://localhost:5173/auth/google/callback}
 
-      # Vault（Obsidian vault の GitHub リポジトリ）
-      VAULT_REPO_URL: ${VAULT_REPO_URL:-}
-      VAULT_BRANCH: ${VAULT_BRANCH:-vault-web-dev}
-      VAULT_CLONE_DIR: /vault-data/repo
-      VAULT_SSH_KEY_PATH: /run/secrets/vault_deploy_key
-      VAULT_GIT_AUTHOR_NAME: ${VAULT_GIT_AUTHOR_NAME:-vault-web}
-      VAULT_GIT_AUTHOR_EMAIL: ${VAULT_GIT_AUTHOR_EMAIL:-vault-web@localhost}
+      # Vault の接続設定（repo_url / branch / Deploy Key）はユーザーごとに
+      # DB（vault.VaultConfig）へ持つ。画面 /settings/vault から設定する。
+      # サーバ側に残るのは clone・鍵・ロックを置く作業領域だけ。
+      VAULT_DATA_DIR: /vault-data
     ports:
       - "8000:8000"
     volumes:
       - ./backend:/app
       - dev_media_files:/app/media
       - ./backups:/app/backups
-      # vault の clone 先（git の作業ツリー。DB とは別に永続化）
+      # vault の作業領域（<user.id>/repo・<user.id>/ssh。DB とは別に永続化）
       - vault_repo_dev:/vault-data
-      # Deploy Key（read-only。secrets/ は .gitignore 済み）
-      - ./secrets/vault_deploy_key:/run/secrets/vault_deploy_key:ro
     depends_on:
       postgres:
         condition: service_healthy

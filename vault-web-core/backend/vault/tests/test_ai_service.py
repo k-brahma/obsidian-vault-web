@@ -17,7 +17,7 @@ from vault.ai_service import (
     source_wikilink,
     stream_concierge_reply,
 )
-from vault.models import ChatMessage, ChatThread
+from vault.models import ChatMessage, ChatThread, Note, NoteChunk
 
 
 class TestAiServiceBuildConciergeSystemPrompt:
@@ -138,21 +138,40 @@ class TestAiServiceBuildHistoryMessages:
 
 
 class TestAiServiceRetrieveSources:
-    def test_delegates_to_hybrid_search(self, monkeypatch):
-        """hybrid_search に委譲し、件数上限を渡すことを確認する。"""
+    def test_delegates_to_hybrid_search_with_the_users_service(
+        self, indexing_service, monkeypatch
+    ):
+        """hybrid_search にサービスごと委譲し、件数上限を渡すことを確認する。
+
+        サービスを素通しすることで、検索がそのユーザーのノートに閉じる。
+        """
         captured = {}
 
-        def _fake(query, limit):
+        def _fake(service, query, limit):
+            captured['service'] = service
             captured['query'] = query
             captured['limit'] = limit
             return [{'path': 'a.md'}]
 
         monkeypatch.setattr(ai_service, 'hybrid_search', _fake)
 
-        result = retrieve_sources('質問', limit=3)
+        result = retrieve_sources(indexing_service, '質問', limit=3)
 
         assert result == [{'path': 'a.md'}]
-        assert captured == {'query': '質問', 'limit': 3}
+        assert captured == {'service': indexing_service, 'query': '質問', 'limit': 3}
+
+    def test_only_returns_the_service_owners_notes(self, indexing_service, user, other_user):
+        """他ユーザーのノートが根拠候補に混ざらないことを確認する。"""
+        mine = Note.objects.create(user=user, path='mine.md', title='自分', content_hash='1')
+        NoteChunk.objects.create(note=mine, ordinal=0, content='alpha の話。')
+        theirs = Note.objects.create(
+            user=other_user, path='theirs.md', title='他人', content_hash='2'
+        )
+        NoteChunk.objects.create(note=theirs, ordinal=0, content='alpha の話。')
+
+        sources = retrieve_sources(indexing_service, 'alpha')
+
+        assert {s['path'] for s in sources} == {'mine.md'}
 
 
 class TestAiServiceStreamConciergeReply:

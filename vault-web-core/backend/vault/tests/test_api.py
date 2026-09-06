@@ -24,7 +24,7 @@ def client():
 @pytest.fixture
 def indexed_vault(service):
     """clone 済み vault をインデックスした状態にする。"""
-    full_reindex(embed=False)
+    full_reindex(service, embed=False)
     return service
 
 
@@ -68,10 +68,11 @@ class TestVaultApiGetStatus:
         assert response.status_code == 200
         assert data['branch'] == 'main'
         assert data['note_count'] == Note.objects.count()
+        assert data['configured'] is True
         assert data['embedding_enabled'] is False
         assert data['github_repo_url'] == 'https://github.com/example/vault'
 
-    def test_reports_null_before_first_sync(self, client, auth_headers, vault_settings):
+    def test_reports_null_before_first_sync(self, client, auth_headers, vault_config):
         """一度も同期していなければ head_commit などが null であることを確認する。"""
         data = client.get('/api/vault/status/', **auth_headers).json()
 
@@ -207,10 +208,14 @@ class TestVaultApiResolveWikilink:
 
         assert response.json()['path'] == '40_Knowledge/sample.md'
 
-    def test_prefers_the_shallowest_path_on_duplicates(self, client, auth_headers, indexed_vault):
+    def test_prefers_the_shallowest_path_on_duplicates(
+        self, client, auth_headers, indexed_vault, user
+    ):
         """同名が複数あるときは最も浅いパスを返すことを確認する。"""
-        Note.objects.create(path='deep/deeper/同名.md', title='同名', content_hash='a')
-        Note.objects.create(path='同名.md', title='同名', content_hash='b')
+        Note.objects.create(
+            user=user, path='deep/deeper/同名.md', title='同名', content_hash='a'
+        )
+        Note.objects.create(user=user, path='同名.md', title='同名', content_hash='b')
 
         response = client.get('/api/vault/resolve/', {'name': '同名'}, **auth_headers)
 
@@ -561,38 +566,44 @@ class TestVaultApiSendChatMessage:
 
 
 class TestVaultApiFindBacklinks:
-    def test_matches_title_and_filename_forms(self, db):
+    def test_matches_title_and_filename_forms(self, user, db):
         """title 一致とファイル名一致の両方で被リンクを拾うことを確認する。"""
         Note.objects.create(
-            path='a.md', title='A', content_hash='1', wikilinks=['サンプル知識']
+            user=user, path='a.md', title='A', content_hash='1', wikilinks=['サンプル知識']
         )
-        Note.objects.create(path='b.md', title='B', content_hash='2', wikilinks=['sample'])
-        Note.objects.create(path='c.md', title='C', content_hash='3', wikilinks=['無関係'])
+        Note.objects.create(
+            user=user, path='b.md', title='B', content_hash='2', wikilinks=['sample']
+        )
+        Note.objects.create(
+            user=user, path='c.md', title='C', content_hash='3', wikilinks=['無関係']
+        )
 
-        result = vault_api.find_backlinks('40_Knowledge/sample.md', 'サンプル知識')
+        result = vault_api.find_backlinks(user, '40_Knowledge/sample.md', 'サンプル知識')
 
         assert {b['path'] for b in result} == {'a.md', 'b.md'}
 
-    def test_excludes_self_reference(self, db):
+    def test_excludes_self_reference(self, user, db):
         """自分自身は backlinks に含めないことを確認する。"""
-        Note.objects.create(path='self.md', title='Self', content_hash='1', wikilinks=['Self'])
+        Note.objects.create(
+            user=user, path='self.md', title='Self', content_hash='1', wikilinks=['Self']
+        )
 
-        assert vault_api.find_backlinks('self.md', 'Self') == []
+        assert vault_api.find_backlinks(user, 'self.md', 'Self') == []
 
 
 class TestVaultApiResolveNote:
-    def test_title_match_is_case_insensitive(self, db):
+    def test_title_match_is_case_insensitive(self, user, db):
         """タイトル一致で大文字小文字を区別しないことを確認する。"""
-        Note.objects.create(path='x.md', title='MyNote', content_hash='1')
+        Note.objects.create(user=user, path='x.md', title='MyNote', content_hash='1')
 
-        assert vault_api.resolve_note('mynote').path == 'x.md'
+        assert vault_api.resolve_note(user, 'mynote').path == 'x.md'
 
-    def test_falls_back_to_filename_match(self, db):
+    def test_falls_back_to_filename_match(self, user, db):
         """タイトルで見つからなければファイル名で解決することを確認する。"""
-        Note.objects.create(path='dir/target.md', title='まったく違う', content_hash='1')
+        Note.objects.create(user=user, path='dir/target.md', title='まったく違う', content_hash='1')
 
-        assert vault_api.resolve_note('target').path == 'dir/target.md'
+        assert vault_api.resolve_note(user, 'target').path == 'dir/target.md'
 
-    def test_returns_none_when_missing(self, db):
+    def test_returns_none_when_missing(self, user, db):
         """見つからなければ None を返すことを確認する。"""
-        assert vault_api.resolve_note('存在しない') is None
+        assert vault_api.resolve_note(user, '存在しない') is None

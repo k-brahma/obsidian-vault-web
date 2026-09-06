@@ -1,16 +1,20 @@
 """vault の GitHub clone を扱う唯一の入口（``VaultService``）。
 
 API・indexer・管理コマンドはすべてこのクラス経由でファイルシステムと git に
-触る。ここに集約する理由は 2 つ:
+触る。ここに集約する理由は 3 つ:
 
 - **パスの安全規則を 1 箇所で強制するため**。``..``・絶対パス・symlink・除外
   ディレクトリの判定を呼び出し側に散らさない。
-- **書き込み経路を 1 本にするため**。Web からの書き込みは ``VAULT_INBOX_DIR``
-  配下への新規ファイル追加だけで、既存ノートの上書き・削除は行わない。
+- **書き込み経路を 1 本にするため**。Web からの書き込みは Inbox 配下への新規
+  ファイル追加だけで、既存ノートの上書き・削除は行わない。
+- **利用者ごとの隔離を保つため**。clone・Deploy Key・ロックはすべて
+  :class:`~vault.models.VaultConfig` が指すユーザー専用ディレクトリに置き、
+  ユーザーをまたいで共有しない。
 
 ノート本文はログに出さない（vault の中身をサーバログに残さないため）。
 """
 
+import base64
 import fcntl
 import hashlib
 import logging
@@ -24,21 +28,34 @@ from datetime import timezone as dt_timezone
 from pathlib import Path
 
 import frontmatter
-from django.conf import settings
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from django.utils import timezone
 
-from .models import Note
+from .models import Note, SyncState, VaultConfig
+from .validators import GIT_COMMAND, VaultConfigError
 
 logger = logging.getLogger('vault')
 
 #: git サブプロセスのタイムアウト（秒）。ネットワーク越しの fetch/push を含む。
 GIT_TIMEOUT = 120
 
+#: 接続確認（``ls-remote``）のタイムアウト（秒）。画面から同期的に呼ぶので短い。
+LS_REMOTE_TIMEOUT = 30
+
 #: Windows / GitHub 双方で安全に扱えないファイル名文字。``-`` に置換する。
 FILENAME_FORBIDDEN_RE = re.compile(r'[/\\:*?"<>|]')
 
 #: 同名ファイルがあったときに付ける連番の上限。
 MAX_FILENAME_ATTEMPTS = 100
+
+#: ``test_connection`` が返す定型メッセージ。git の生出力は載せない
+#: （鍵・トークン・リモートのパスが混ざりうるため）。
+CONNECTION_OK = 'connected'
+CONNECTION_AUTH_FAILED = 'authentication failed'
+CONNECTION_NOT_FOUND = 'repository not found'
+CONNECTION_TIMEOUT = 'timeout'
+CONNECTION_ERROR = 'error'
 
 
 def decode_note_bytes(data: bytes) -> str:
@@ -81,6 +98,14 @@ class VaultPushError(VaultGitError):
     """
 
 
+class VaultNotConfiguredError(VaultError):
+    """そのユーザーの ``VaultConfig`` が無い（または ``repo_url`` が空）。
+
+    API 層で 409 ``vault not configured`` に変換し、frontend を
+    ``/settings/vault`` へ誘導する。
+    """
+
+
 def _utc(dt: datetime) -> datetime:
     """naive datetime を UTC 付きにそろえる。"""
     if timezone.is_naive(dt):
@@ -88,18 +113,89 @@ def _utc(dt: datetime) -> datetime:
     return dt.astimezone(dt_timezone.utc)
 
 
-class VaultService:
-    """vault の clone に対する git 操作・読み出し・Inbox 追加をまとめたサービス。"""
+def classify_connection_error(stderr: str) -> str:
+    """``ls-remote`` の失敗理由を定型メッセージに丸める。
 
-    def __init__(self):
-        self.repo_url = settings.VAULT_REPO_URL
-        self.branch = settings.VAULT_BRANCH
-        self.clone_dir = Path(settings.VAULT_CLONE_DIR)
-        self.ssh_key_path = settings.VAULT_SSH_KEY_PATH or ''
-        self.author_name = settings.VAULT_GIT_AUTHOR_NAME
-        self.author_email = settings.VAULT_GIT_AUTHOR_EMAIL
-        self.inbox_dir = settings.VAULT_INBOX_DIR
-        self.exclude_dirs = set(settings.VAULT_INDEX_EXCLUDE_DIRS)
+    stderr をそのまま画面へ返すと Deploy Key のパスやリモートの詳細が漏れる
+    ため、分類だけを外に出す（原文はログにだけ残す）。
+    """
+    lowered = (stderr or '').lower()
+    if 'permission denied' in lowered or 'publickey' in lowered or 'authenticity' in lowered:
+        return CONNECTION_AUTH_FAILED
+    if 'not found' in lowered or 'does not exist' in lowered or 'not appear to be a git' in lowered:
+        return CONNECTION_NOT_FOUND
+    return CONNECTION_ERROR
+
+
+def generate_deploy_key(config: VaultConfig) -> dict:
+    """ed25519 の鍵ペアを作って ``config`` に保存する（保存は呼び出し側）。
+
+    OpenSSH 形式の秘密鍵を暗号化して持ち、公開鍵は GitHub の Deploy keys に
+    そのまま貼れる 1 行（``ssh-ed25519 AAAA… vault-web (<email>)``）にする。
+
+    :return: ``{'deploy_key_public': str, 'deploy_key_fingerprint': str}``。
+        秘密鍵は返さない（API に載せてはいけないため）。
+    """
+    key = Ed25519PrivateKey.generate()
+    private_pem = key.private_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PrivateFormat.OpenSSH,
+        encryption_algorithm=serialization.NoEncryption(),
+    ).decode('utf-8')
+    public_raw = key.public_key().public_bytes(
+        encoding=serialization.Encoding.OpenSSH,
+        format=serialization.PublicFormat.OpenSSH,
+    ).decode('utf-8')
+
+    public_line = f'{public_raw} vault-web ({config.user.email})'
+    fingerprint = ssh_fingerprint(public_raw)
+    config.set_deploy_key(private_pem, public_line, fingerprint)
+    return {'deploy_key_public': public_line, 'deploy_key_fingerprint': fingerprint}
+
+
+def ssh_fingerprint(public_raw: str) -> str:
+    """``ssh-ed25519 AAAA…`` から ``SHA256:…``（末尾 ``=`` なし）を作る。"""
+    blob = base64.b64decode(public_raw.split()[1])
+    digest = hashlib.sha256(blob).digest()
+    return 'SHA256:' + base64.b64encode(digest).decode('ascii').rstrip('=')
+
+
+def reset_data(config: VaultConfig) -> dict:
+    """clone・鍵ファイル・そのユーザーの索引を捨てる。
+
+    ``repo_url`` / ``branch`` を変えたときは索引が旧リポジトリのものになるため
+    必ず呼ぶ。**チャット履歴は消さない**（vault と独立した資産のため）。
+
+    :return: ``{'notes': int, 'sync_states': int}``（削除件数）。
+    """
+    for directory in (config.clone_dir, config.ssh_dir):
+        shutil.rmtree(directory, ignore_errors=True)
+    if config.lock_path.exists():
+        config.lock_path.unlink(missing_ok=True)
+
+    _, per_model = Note.objects.filter(user=config.user).delete()
+    sync_deleted, _ = SyncState.objects.filter(user=config.user).delete()
+    return {'notes': per_model.get('vault.Note', 0), 'sync_states': sync_deleted}
+
+
+class VaultService:
+    """1 ユーザー分の vault clone に対する git 操作・読み出し・Inbox 追加。
+
+    生成には :class:`~vault.models.VaultConfig` が要る。設定を持たない
+    ユーザーの入口を塞ぐため、``request`` からは :func:`get_vault_service` を
+    経由すること。
+    """
+
+    def __init__(self, config: VaultConfig):
+        self.config = config
+        self.user = config.user
+        self.repo_url = config.repo_url
+        self.branch = config.branch
+        self.clone_dir = config.clone_dir
+        self.author_name = config.git_author_name
+        self.author_email = config.git_author_email
+        self.inbox_dir = config.inbox_dir
+        self.exclude_dirs = set(config.index_exclude_dirs or [])
         self._ssh_command = None
 
     # ------------------------------------------------------------------
@@ -107,15 +203,15 @@ class VaultService:
     # ------------------------------------------------------------------
     @property
     def work_root(self) -> Path:
-        """clone_dir の親。SSH 鍵のコピーとロックファイルを置く作業領域。"""
-        return self.clone_dir.parent
+        """clone・鍵・ロックを置くユーザー専用ディレクトリ。"""
+        return self.config.data_dir
 
     def _prepare_ssh_command(self) -> str | None:
-        """Deploy Key を使える形に整えて ``GIT_SSH_COMMAND`` を組み立てる。
+        """Deploy Key を書き出して ``GIT_SSH_COMMAND`` を組み立てる。
 
-        ``VAULT_SSH_KEY_PATH`` は read-only mount かつ Windows ホスト由来のため
-        パーミッションが 0644/0755 になり、ssh が「too open」として拒否する。
-        そこで書き込み可能な作業領域へコピーして 0600 に落としてから使う。
+        鍵は DB に暗号化して持っているので、ssh に渡すためにユーザー専用の
+        ``ssh/`` へ 0600 で書き出す。内容が同じなら書き直さない（毎リクエスト
+        ディスクに触らないため）。
 
         :return: ``GIT_SSH_COMMAND`` の値。鍵が無ければ ``None``（ローカルの
             bare リポジトリを相手にするテストではこれで動く）。
@@ -123,20 +219,22 @@ class VaultService:
         if self._ssh_command is not None:
             return self._ssh_command or None
 
-        source = Path(self.ssh_key_path) if self.ssh_key_path else None
-        if not source or not source.is_file():
+        private = self.config.get_deploy_key_private()
+        if not private:
             self._ssh_command = ''
             return None
 
-        ssh_dir = self.work_root / 'ssh'
+        ssh_dir = self.config.ssh_dir
         ssh_dir.mkdir(parents=True, exist_ok=True)
-        key_copy = ssh_dir / 'id_key'
-        shutil.copyfile(source, key_copy)
-        os.chmod(key_copy, 0o600)
+        key_path = ssh_dir / 'id_key'
+        content = private if private.endswith('\n') else private + '\n'
+        if not key_path.is_file() or key_path.read_text(encoding='utf-8') != content:
+            key_path.write_text(content, encoding='utf-8', newline='\n')
+        os.chmod(key_path, 0o600)
         known_hosts = ssh_dir / 'known_hosts'
 
         self._ssh_command = (
-            f'ssh -i {key_copy} -o IdentitiesOnly=yes '
+            f'ssh -i {key_path} -o IdentitiesOnly=yes '
             f'-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={known_hosts}'
         )
         return self._ssh_command
@@ -166,9 +264,13 @@ class VaultService:
         return env
 
     def _run_git(self, args: list[str], *, for_commit: bool = False, check: bool = True, cwd=None):
-        """git を 1 回実行する。``check`` が真で失敗したら :class:`VaultGitError`。"""
+        """git を 1 回実行する。``check`` が真で失敗したら :class:`VaultGitError`。
+
+        ``ext::`` などの危険なプロトコルは :data:`~vault.validators.GIT_COMMAND`
+        の ``-c`` で塞いである。
+        """
         result = subprocess.run(
-            ['git', *args],
+            [*GIT_COMMAND, *args],
             cwd=str(cwd or self.clone_dir),
             env=self._git_env(for_commit=for_commit),
             capture_output=True,
@@ -183,8 +285,57 @@ class VaultService:
         return result
 
     def lock(self):
-        """sync / capture を直列化する排他ロックを返す（context manager）。"""
-        return _VaultLock(self.work_root / 'vault.lock')
+        """sync / capture を直列化する排他ロックを返す（context manager）。
+
+        ロックファイルはユーザー専用なので、他の利用者の同期を待たない。
+        """
+        return _VaultLock(self.config.lock_path)
+
+    # ------------------------------------------------------------------
+    # 接続確認
+    # ------------------------------------------------------------------
+    def test_connection(self) -> dict:
+        """``git ls-remote`` でリモートに届くかだけを確かめる（clone はしない）。
+
+        :return: ``{'ok': bool, 'message': str, 'branch_found': bool}``。
+            ``message`` は定型文のみで、git の生出力は含めない。
+        :raises VaultConfigError: ``repo_url`` が設定されていない場合。
+        """
+        if not self.repo_url:
+            raise VaultConfigError('repo_url is not configured')
+
+        self.work_root.mkdir(parents=True, exist_ok=True)
+        try:
+            result = subprocess.run(
+                [*GIT_COMMAND, 'ls-remote', '--heads', '--', self.repo_url],
+                cwd=str(self.work_root),
+                env=self._git_env(),
+                capture_output=True,
+                text=True,
+                timeout=LS_REMOTE_TIMEOUT,
+            )
+        except subprocess.TimeoutExpired:
+            logger.warning('ls-remote timed out (user=%s)', self.config.user_id)
+            return {'ok': False, 'message': CONNECTION_TIMEOUT, 'branch_found': False}
+
+        if result.returncode != 0:
+            logger.warning(
+                'ls-remote failed (user=%s rc=%s): %s',
+                self.config.user_id,
+                result.returncode,
+                result.stderr.strip()[:200],
+            )
+            return {
+                'ok': False,
+                'message': classify_connection_error(result.stderr),
+                'branch_found': False,
+            }
+
+        wanted = f'refs/heads/{self.branch}'
+        branch_found = any(
+            line.split('\t')[-1].strip() == wanted for line in result.stdout.splitlines()
+        )
+        return {'ok': True, 'message': CONNECTION_OK, 'branch_found': branch_found}
 
     # ------------------------------------------------------------------
     # git 操作
@@ -197,16 +348,17 @@ class VaultService:
         if (self.clone_dir / '.git').exists():
             return False
         if not self.repo_url:
-            raise VaultGitError('VAULT_REPO_URL is not configured')
+            raise VaultGitError('repo_url is not configured')
 
         self.clone_dir.parent.mkdir(parents=True, exist_ok=True)
-        logger.info('cloning vault repository into %s', self.clone_dir)
+        logger.info('cloning vault repository for user=%s', self.config.user_id)
         self._run_git(
             [
                 'clone',
                 '--branch',
                 self.branch,
                 '--single-branch',
+                '--',
                 self.repo_url,
                 str(self.clone_dir),
             ],
@@ -403,10 +555,14 @@ class VaultService:
     # 読み出し
     # ------------------------------------------------------------------
     def github_url(self, path: str) -> str:
-        """GitHub 上でそのノートを開く URL を組み立てる。"""
-        return settings.VAULT_GITHUB_BLOB_URL.format(
-            branch=self.branch, path=urllib.parse.quote(path)
-        )
+        """GitHub 上でそのノートを開く URL を組み立てる。
+
+        テンプレートが無い（GitHub 以外・未設定）ときは空文字を返す。
+        """
+        template = self.config.effective_github_blob_url
+        if not template:
+            return ''
+        return template.format(branch=self.branch, path=urllib.parse.quote(path))
 
     def read_note(self, path: str) -> dict:
         """ノートを読み、frontmatter と本文に分けて返す。
@@ -494,7 +650,7 @@ class VaultService:
         ディレクトリ（名前順）→ ファイル（名前順）の順に並べる。
         """
         note_paths = list(self.iter_note_paths())
-        note_meta = {n.path: n for n in _index_lookup(note_paths)}
+        note_meta = {n.path: n for n in self._index_lookup(note_paths)}
 
         root = {'name': '', 'path': '', 'type': 'dir', 'children': []}
         dir_nodes = {'': root}
@@ -546,6 +702,17 @@ class VaultService:
         _sort_tree(root)
         return {'root': root}
 
+    def _index_lookup(self, paths: list[str]):
+        """ツリー表示に使うインデックス済み Note をまとめて引く。
+
+        必ず ``user`` で絞る（他ユーザーの同名パスのタイトルを拾わないため）。
+        未インデックスのファイルはファイルシステムから読むフォールバックがある
+        ので、ここで欠けていても構わない。
+        """
+        return Note.objects.filter(user=self.user, path__in=paths).only(
+            'path', 'title', 'size', 'modified_at'
+        )
+
     # ------------------------------------------------------------------
     # 書き込み（Inbox への新規追加のみ）
     # ------------------------------------------------------------------
@@ -562,7 +729,7 @@ class VaultService:
         return f'{now.strftime("%Y-%m-%d")}-{clean}', clean
 
     def create_inbox_note(self, title: str, body: str) -> dict:
-        """``00_Inbox/`` に新規ノートを作り、commit して push する。
+        """Inbox に新規ノートを作り、commit して push する。
 
         **既存ファイルは絶対に上書きしない**（同名があれば ``-2``, ``-3`` …）。
         push に失敗した場合も commit はローカルに残し、:class:`VaultPushError` を
@@ -665,34 +832,24 @@ def _jsonable(value):
     return str(value)
 
 
-def _index_lookup(paths: list[str]):
-    """ツリー表示に使うインデックス済み Note をまとめて引く。
+def get_vault_config(user) -> VaultConfig | None:
+    """そのユーザーの設定を返す（無ければ ``None``）。"""
+    return VaultConfig.objects.filter(user=user).first()
 
-    未インデックスのファイルはファイルシステムから読むフォールバックがあるため、
-    ここで欠けていても構わない。
+
+def get_vault_service(user) -> VaultService:
+    """ログイン中ユーザー用の :class:`VaultService` を作る。
+
+    毎回新しく作るのは、設定が画面から変わりうる以上プロセス内キャッシュが
+    すぐ陳腐化するため（鍵の書き出しは内容が同じならスキップされる）。
+
+    :raises VaultNotConfiguredError: 設定が無い / ``repo_url`` が空の場合。
+        API 層で 409 に変換する。
     """
-    return Note.objects.filter(path__in=paths).only('path', 'title', 'size', 'modified_at')
-
-
-_service = None
-
-
-def get_vault_service() -> VaultService:
-    """プロセス内で使い回す :class:`VaultService` を返す。
-
-    SSH 鍵のコピーと chmod を毎リクエスト行わないためにシングルトンにしている。
-    設定を差し替えるテストからは :func:`reset_vault_service` で捨てる。
-    """
-    global _service
-    if _service is None:
-        _service = VaultService()
-    return _service
-
-
-def reset_vault_service() -> None:
-    """キャッシュしたサービスを破棄する（設定を変えるテスト用）。"""
-    global _service
-    _service = None
+    config = get_vault_config(user)
+    if config is None or not config.repo_url:
+        raise VaultNotConfiguredError('vault not configured')
+    return VaultService(config)
 
 
 def _sort_tree(node: dict) -> None:

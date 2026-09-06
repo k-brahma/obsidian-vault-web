@@ -12,15 +12,22 @@ class ErrorSchema(Schema):
 
 
 class StatusSchema(Schema):
-    branch: str
+    """``configured`` が ``False`` のときは他の値を ``null`` / 0 で返す。
+
+    設定が無いユーザーでもナビゲーションを描けるよう、status だけは 409 に
+    しない（API_CONTRACT §1）。
+    """
+
+    branch: str | None = None
     head_commit: str | None = None
     head_committed_at: datetime | None = None
     last_synced_at: datetime | None = None
     last_indexed_at: datetime | None = None
-    note_count: int
-    chunk_count: int
-    embedding_enabled: bool
-    github_repo_url: str
+    note_count: int = 0
+    chunk_count: int = 0
+    embedding_enabled: bool = False
+    github_repo_url: str | None = None
+    configured: bool
 
 
 class SyncResultSchema(Schema):
@@ -137,3 +144,64 @@ class ThreadDetailSchema(Schema):
 
 class ChatSendSchema(Schema):
     message: str
+
+
+# ---------------------------------------------------------------------------
+# ユーザーごとの vault 設定（API_CONTRACT §7）
+# ---------------------------------------------------------------------------
+class VaultConfigSchema(Schema):
+    """``GET /config/`` の応答。
+
+    **秘密鍵は絶対に含めない。** 出すのは公開鍵と fingerprint だけで、
+    ``deploy_key_private_encrypted`` はこのスキーマに存在しない。
+    """
+
+    configured: bool
+    repo_url: str
+    branch: str
+    git_author_name: str
+    git_author_email: str
+    inbox_dir: str
+    index_exclude_dirs: list[str]
+    github_blob_url: str
+    deploy_key_public: str
+    deploy_key_fingerprint: str
+    has_deploy_key: bool
+    clone_present: bool
+    updated_at: datetime | None = None
+
+
+class VaultConfigSaveResultSchema(VaultConfigSchema):
+    """``PUT /config/`` の応答。``reset`` は索引と clone を捨てたかどうか。"""
+
+    reset: bool
+
+
+class VaultConfigInSchema(Schema):
+    """``PUT /config/`` の入力。
+
+    値の検証は :mod:`vault.validators` が行う（ここでは型だけを見る）。
+    """
+
+    repo_url: str
+    branch: str = 'main'
+    git_author_name: str = 'vault-web'
+    git_author_email: str = 'vault-web@localhost'
+    inbox_dir: str = '00_Inbox'
+    index_exclude_dirs: list[str] | None = None
+    github_blob_url: str = ''
+
+
+class DeployKeySchema(Schema):
+    """``POST /config/deploy-key/`` の応答（公開情報のみ）。"""
+
+    deploy_key_public: str
+    deploy_key_fingerprint: str
+
+
+class ConnectionTestSchema(Schema):
+    """``POST /config/test/`` の応答。``message`` は定型文のみ。"""
+
+    ok: bool
+    message: str
+    branch_found: bool

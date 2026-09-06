@@ -2,7 +2,6 @@
 Django settings for obsidian-vault-web.
 """
 
-import re
 from datetime import timedelta
 from pathlib import Path
 
@@ -306,41 +305,11 @@ BACKEND_PUBLIC_URL = config('BACKEND_PUBLIC_URL', default='')
 # ---------------------------------------------------------------------------
 # Vault（Obsidian vault の GitHub リポジトリ）
 # ---------------------------------------------------------------------------
-# clone 元（SSH）。Deploy Key で read/write する。必須（.env で設定する）
-VAULT_REPO_URL = config('VAULT_REPO_URL', default='')
-# 開発中は専用 branch、本番は main
-VAULT_BRANCH = config('VAULT_BRANCH', default='main')
-# コンテナ内の clone 先（compose の volume）
-VAULT_CLONE_DIR = config('VAULT_CLONE_DIR', default=str(BASE_DIR / 'vault-data' / 'repo'))
-# Deploy Key の秘密鍵パス（compose で read-only マウント）
-VAULT_SSH_KEY_PATH = config('VAULT_SSH_KEY_PATH', default='')
-# アプリからの commit の author
-VAULT_GIT_AUTHOR_NAME = config('VAULT_GIT_AUTHOR_NAME', default='vault-web')
-VAULT_GIT_AUTHOR_EMAIL = config('VAULT_GIT_AUTHOR_EMAIL', default='vault-web@localhost')
-# GitHub 上でノートを開くためのベース URL（{branch} と {path} を埋める）。
-# 未設定なら VAULT_REPO_URL が GitHub のときだけ自動で組み立てる（GitHub 以外なら空 = リンクなし）
-
-
-def _default_github_blob_url(repo_url: str) -> str:
-    pattern = r'^(?:git@github\.com:|https://github\.com/)([^/]+)/([^/]+?)(?:\.git)?/?$'
-    match = re.match(pattern, repo_url)
-    if not match:
-        return ''
-    owner, repo = match.groups()
-    return f'https://github.com/{owner}/{repo}/blob/{{branch}}/{{path}}?plain=1'
-
-
-VAULT_GITHUB_BLOB_URL = config('VAULT_GITHUB_BLOB_URL', default='') or _default_github_blob_url(
-    VAULT_REPO_URL
-)
-# クイックメモの保存先フォルダ
-VAULT_INBOX_DIR = config('VAULT_INBOX_DIR', default='00_Inbox')
-# 検索インデックスの対象外（vault ルート直下のディレクトリ名、カンマ区切り）
-VAULT_INDEX_EXCLUDE_DIRS = config(
-    'VAULT_INDEX_EXCLUDE_DIRS',
-    default='scripts,tmp,logs,config,templates',
-    cast=lambda v: [s.strip() for s in v.split(',') if s.strip()],
-)
+# vault の接続設定（repo_url / branch / Deploy Key / 除外ディレクトリなど）は
+# ユーザーごとの DB モデル vault.VaultConfig に持つ。サーバ側の設定はこの
+# 作業領域だけで、配下に <user.id>/repo（clone）・<user.id>/ssh（鍵）・
+# <user.id>/vault.lock を作る。
+VAULT_DATA_DIR = config('VAULT_DATA_DIR', default=str(BASE_DIR / 'vault-data'))
 
 # OpenAI（embedding 専用。回答生成は Anthropic）
 OPENAI_API_KEY = config('OPENAI_API_KEY', default='')

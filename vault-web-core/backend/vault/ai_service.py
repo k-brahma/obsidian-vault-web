@@ -42,13 +42,16 @@ def _build_client() -> anthropic.Anthropic:
     return anthropic.Anthropic(**client_kwargs)
 
 
-def retrieve_sources(query: str, limit: int = DEFAULT_SOURCE_LIMIT) -> list[dict]:
+def retrieve_sources(service, query: str, limit: int = DEFAULT_SOURCE_LIMIT) -> list[dict]:
     """質問に関連するノートチャンクを検索して根拠候補として返す。
+
+    検索は ``service`` が指すユーザーのノートに限定されるため、他ユーザーの
+    本文が system prompt に混ざることはない。
 
     戻り値は ``content`` を含む（system prompt に埋め込むため）。API の
     ``sources`` イベントへ出すときは :func:`public_sources` で本文を落とすこと。
     """
-    return hybrid_search(query, limit=limit)
+    return hybrid_search(service, query, limit=limit)
 
 
 def public_sources(sources: list[dict]) -> list[dict]:
