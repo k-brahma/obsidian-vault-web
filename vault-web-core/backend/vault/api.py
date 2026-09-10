@@ -7,11 +7,16 @@
 受け取り、frontend は ``/settings/vault`` へ誘導する。
 
 チャットの SSE は ``sources`` → ``delta``（複数）→ ``done`` の順にイベントを流す。
+
+**唯一の例外が音声対話の Webhook**（``voice/tools/search/``）で、ElevenLabs から
+呼ばれるため JWT を持たない。共有秘密ヘッダで呼び出し元を、``vault_session`` で
+利用者を決める（API_CONTRACT §5b）。
 """
 
 import json
 import logging
 
+from django.conf import settings
 from django.core.files.base import ContentFile
 from django.db import transaction
 from django.db.models import Count, Q
@@ -52,6 +57,10 @@ from .schemas import (
     VaultConfigInSchema,
     VaultConfigSaveResultSchema,
     VaultConfigSchema,
+    VoiceCreditsSchema,
+    VoiceSessionSchema,
+    VoiceToolResponseSchema,
+    VoiceToolSearchSchema,
 )
 from .search import hybrid_search
 from .services import (
@@ -93,6 +102,18 @@ from .validators import (
     validate_inbox_dir,
     validate_repo_url,
 )
+from .voice_service import (
+    CreditsError,
+    VoiceNotConfiguredError,
+    VoiceSessionError,
+    fetch_conversation_token,
+    fetch_credits,
+    issue_session,
+    resolve_session,
+    tool_results,
+    verify_tool_secret,
+    voice_enabled,
+)
 
 logger = logging.getLogger('vault')
 
@@ -122,6 +143,8 @@ vault_sync_throttle = [SettingsRateThrottle('THROTTLE_VAULT_SYNC_RATE', 'vault_s
 vault_capture_throttle = [SettingsRateThrottle('THROTTLE_VAULT_CAPTURE_RATE', 'vault_capture')]
 vault_chat_throttle = [SettingsRateThrottle('THROTTLE_VAULT_CHAT_RATE', 'vault_chat')]
 vault_speech_throttle = [SettingsRateThrottle('THROTTLE_VAULT_SPEECH_RATE', 'vault_speech')]
+vault_voice_throttle = [SettingsRateThrottle('THROTTLE_VAULT_VOICE_RATE', 'vault_voice')]
+vault_credits_throttle = [SettingsRateThrottle('THROTTLE_VAULT_CREDITS_RATE', 'vault_credits')]
 
 #: 読み上げ機能（ElevenLabs）が未設定のときの定型メッセージ。
 SPEECH_NOT_CONFIGURED_DETAIL = 'speech not configured'
@@ -131,6 +154,24 @@ SPEECH_FAILED_DETAIL = 'speech synthesis failed'
 
 #: 読み上げる本文が（記号だけなどで）空だったときの定型メッセージ。
 SPEECH_EMPTY_DETAIL = 'nothing to read aloud'
+
+#: 音声対話（ElevenLabs Agents）が未設定のときの定型メッセージ。
+VOICE_NOT_CONFIGURED_DETAIL = 'voice not configured'
+
+#: ElevenLabs が会話トークンを返さなかったときの定型メッセージ。
+VOICE_SESSION_FAILED_DETAIL = 'voice session failed'
+
+#: Webhook の共有秘密が一致しなかったときの定型メッセージ。
+VOICE_INVALID_SECRET_DETAIL = 'invalid tool secret'
+
+#: ``vault_session`` が未知 / 失効だったときの定型メッセージ。
+VOICE_SESSION_NOT_FOUND_DETAIL = 'voice session not found'
+
+#: ElevenLabs が残クレジットを返さなかったときの定型メッセージ。
+CREDITS_UNAVAILABLE_DETAIL = 'credits unavailable'
+
+#: Webhook の共有秘密を載せるヘッダ名（Agent のツール定義と対にする）。
+VOICE_TOOL_SECRET_HEADER = 'X-Vault-Tool-Secret'
 
 
 def resolve_author_field(sent, existing, default, validator):
@@ -193,6 +234,7 @@ def get_status(request):
         'chunk_count': NoteChunk.objects.filter(note__user=request.auth).count(),
         'embedding_enabled': embedding_enabled(),
         'speech_enabled': speech_enabled(),
+        'voice_enabled': voice_enabled(),
         'github_repo_url': github_repo_url(service),
         'configured': True,
     }
@@ -572,6 +614,114 @@ def _audio_response(audio, *, cached: bool):
     response['Cache-Control'] = 'private, no-store'
     response['X-Speech-Cached'] = 'true' if cached else 'false'
     return response
+
+
+# ---------------------------------------------------------------------------
+# 音声対話（ElevenLabs Agents。API_CONTRACT §5b）
+# ---------------------------------------------------------------------------
+@router.post(
+    '/voice/sessions/',
+    response={200: VoiceSessionSchema, 409: ErrorSchema, 502: ErrorSchema, 503: ErrorSchema},
+    throttle=vault_voice_throttle,
+)
+def create_voice_session(request):
+    """音声対話を 1 回始めるための接続情報を返す。
+
+    ElevenLabs の会話トークンを**先に**取り、取れてから ``VoiceSession`` を
+    発行する。順序を逆にすると、トークン取得に失敗するたびに使われない
+    セッションが残る。
+
+    - 409: vault 未設定
+    - 502: ElevenLabs が会話トークンを返さなかった
+    - 503: ``voice_enabled`` が false（3 つの設定のどれかが空）
+    """
+    require_service(request)
+    if not voice_enabled():
+        raise HttpError(503, VOICE_NOT_CONFIGURED_DETAIL)
+
+    try:
+        conversation_token = fetch_conversation_token()
+    except VoiceNotConfiguredError:
+        raise HttpError(503, VOICE_NOT_CONFIGURED_DETAIL) from None
+    except VoiceSessionError:
+        raise HttpError(502, VOICE_SESSION_FAILED_DETAIL) from None
+
+    session = issue_session(request.auth)
+    return Status(200, {
+        'conversation_token': conversation_token,
+        'vault_session': session.token,
+        'expires_at': session.expires_at,
+        'agent_id': settings.ELEVENLABS_AGENT_ID,
+    })
+
+
+@router.get(
+    '/voice/credits/',
+    response={200: VoiceCreditsSchema, 502: ErrorSchema, 503: ErrorSchema},
+    throttle=vault_credits_throttle,
+)
+def get_voice_credits(request):
+    """ElevenLabs の残クレジットを返す（API_CONTRACT §5b-3）。
+
+    **``require_service`` を呼ばない**（契約）。読み上げ・音声対話の枠は
+    サーバの API キーに紐づくもので vault とは無関係なので、vault 未設定の
+    ユーザーにも返す。キャッシュもしない（会話直後の減り方を見るため）。
+
+    - 502: ElevenLabs が残高を返さなかった
+    - 503: ``ELEVENLABS_API_KEY`` 未設定（読み上げと同じ detail）
+    """
+    try:
+        credits = fetch_credits()
+    except SpeechNotConfiguredError:
+        raise HttpError(503, SPEECH_NOT_CONFIGURED_DETAIL) from None
+    except CreditsError:
+        raise HttpError(502, CREDITS_UNAVAILABLE_DETAIL) from None
+    return Status(200, credits)
+
+
+@router.post(
+    '/voice/tools/search/',
+    auth=None,
+    response={
+        200: VoiceToolResponseSchema,
+        400: ErrorSchema,
+        401: ErrorSchema,
+        404: ErrorSchema,
+        409: ErrorSchema,
+    },
+)
+def voice_tool_search(request, payload: VoiceToolSearchSchema):
+    """Agent の検索ツールの Webhook（**JWT 認証なし**）。
+
+    JWT が付かない代わりに、2 つの値で入口を絞る。
+
+    - ``X-Vault-Tool-Secret`` … 呼び出し元が ElevenLabs であること
+    - ``vault_session`` … どの利用者の vault を引くか
+
+    検索は §5 のチャットと同じハイブリッド検索で、対象はセッションの持ち主の
+    ノートだけ。他人のセッションから自分のノートは出ない。
+
+    - 401: 共有秘密が無い / 一致しない
+    - 404: ``vault_session`` が未知・失効・削除済み
+    - 409: セッション発行後に vault 設定が消された
+    """
+    if not verify_tool_secret(request.headers.get(VOICE_TOOL_SECRET_HEADER)):
+        raise HttpError(401, VOICE_INVALID_SECRET_DETAIL)
+
+    session = resolve_session(payload.vault_session)
+    if session is None:
+        raise HttpError(404, VOICE_SESSION_NOT_FOUND_DETAIL)
+
+    try:
+        service = get_vault_service(session.user)
+    except VaultNotConfiguredError:
+        raise HttpError(409, NOT_CONFIGURED_DETAIL) from None
+    except VaultConfigError as exc:
+        raise HttpError(400, str(exc)) from None
+
+    sources = retrieve_sources(service, payload.query, limit=settings.VOICE_TOOL_RESULT_LIMIT)
+    results = tool_results(sources)
+    return Status(200, {'results': results, 'count': len(results)})
 
 
 # ---------------------------------------------------------------------------

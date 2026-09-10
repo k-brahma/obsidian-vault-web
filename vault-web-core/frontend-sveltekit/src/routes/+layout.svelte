@@ -249,6 +249,13 @@
                   >
                     {t($uiLocale, 'nav.chat')}
                   </a>
+                  <a
+                    href="/voice"
+                    class="nav-link"
+                    class:active={page.url.pathname.startsWith('/voice')}
+                  >
+                    {t($uiLocale, 'nav.voice')}
+                  </a>
                 </div>
               </div>
               <div class="nav-actions">
@@ -441,6 +448,22 @@
                   />
                 </svg>
                 {t($uiLocale, 'nav.chat')}
+              </a>
+              <a
+                href="/voice"
+                class="mobile-nav-link"
+                class:active={page.url.pathname.startsWith('/voice')}
+                onclick={closeMobileMenu}
+              >
+                <svg class="mobile-nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor">
+                  <path
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    stroke-width="2"
+                    d="M12 14a3 3 0 003-3V5a3 3 0 00-6 0v6a3 3 0 003 3zm7-3a7 7 0 01-14 0m7 7v4m-4 0h8"
+                  />
+                </svg>
+                {t($uiLocale, 'nav.voice')}
               </a>
               <button
                 class="mobile-nav-link mobile-sync"

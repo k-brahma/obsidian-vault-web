@@ -60,6 +60,22 @@ export const vaultService = {
     return (await api.post(`${base}/capture/`, { title, body })).data
   },
 
+  /**
+   * 音声対話（ElevenLabs Agents）を 1 回始めるための接続情報を取る。
+   * `{ conversation_token, vault_session, expires_at, agent_id }` を返す。
+   */
+  async createVoiceSession() {
+    return (await api.post(`${base}/voice/sessions/`)).data
+  },
+
+  /**
+   * ElevenLabs のクレジット残高（サーバの API キーの枠）を取る。
+   * `{ tier, used, limit, remaining, resets_at }` を返す。キャッシュしない。
+   */
+  async getVoiceCredits() {
+    return (await api.get(`${base}/voice/credits/`)).data
+  },
+
   async listThreads() {
     return (await api.get(`${base}/chat/threads/`)).data
   },
@@ -180,6 +196,9 @@ const KNOWN_DETAILS = {
   'speech not configured': '読み上げが未設定です（ELEVENLABS_API_KEY）。',
   'speech synthesis failed': '音声の生成に失敗しました。しばらくしてからやり直してください。',
   'nothing to read aloud': 'この回答には読み上げる本文がありません。',
+  'voice not configured': '音声対話が未設定です（ELEVENLABS_AGENT_ID など）。',
+  'voice session failed': '音声対話を開始できませんでした。しばらくしてからやり直してください。',
+  'credits unavailable': '残高を取得できませんでした。',
 }
 
 export function getVaultError(error, fallback = '処理に失敗しました。') {

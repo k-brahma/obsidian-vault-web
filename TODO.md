@@ -16,6 +16,16 @@
 - [ ] 検索の AND をチャンク単位からノート単位へ切り替える選択肢（現状は同じノートの別見出しに分かれた語はヒットしない）
 - [ ] wikilink の解決を `resolve` API に統一し、同名ノートの曖昧さを UI で選ばせる
 
+## 音声対話（ElevenLabs）の次の一手
+
+2026-09-10 に `/voice`（Agents Platform + WebRTC + 検索ツールの Webhook）を実装した。ここから先の候補。
+
+- [ ] **日本語ネイティブの声に切り替える**: 有料プラン（Starter 以上）ならライブラリ音声が API から使える。`.env` の `ELEVENLABS_VOICE_ID` を差し替えて `setup_voice_agent` を再実行するだけ（例: "Aya" `MXKtCrra8fvlDUbfKUT1`）。同じ値が `/chat` の読み上げにも効く
+- [ ] **自分の声のクローン**: Instant Voice Cloning（Starter 以上）でコンシェルジュを自分の声にする。録音データの前処理は既存の `tts-recorder` を流用できる。講師業（自分の声で教材を読む）ともつながる
+- [ ] **遅延を数字で出す**: 会話ログ `GET /v1/convai/conversations/{id}` の `conversation_turn_metrics` に `convai_tts_service_ttfb` / `convai_ttf_audio_since_silence` が入っている。「質問を言い終えてから最初の音が出るまで」を実測して DevLog に書く。ツール呼び出し（Webhook）がどれだけ効いているかも同時に見える
+- [ ] **自前構成での再実装（比較用）**: Scribe（STT）+ 既存の RAG + ストリーミング TTS を WebSocket で自分で組み、Agents Platform 版と遅延・実装量・制御しやすさを比べる。「製品を使える」ではなく「製品の裏側を理解している」を示す材料
+- [ ] **会話の内容を vault に残す**: 今は画面を閉じると消える。音声のやりとりを `00_Inbox/` にノート化する（既存の capture API を使う）。声で拾ったメモがそのまま vault に入る形にしたい
+
 ## 運用
 
 - [ ] **読み上げ音声の保存先を本番では R2 に切り替える**: Cloudflare R2 のバケット（`obsidian-konesite-com-media`）は作成済み。`django-storages[s3]` を requirements に足し、`STORAGES['vault_audio']` の BACKEND を `storages.backends.s3.S3Storage`（`endpoint_url` = R2 の S3 API、`default_acl` なし、`querystring_auth` は使わない = URL 配信しない）にする。`.env` に R2 のアクセスキー・シークレット・バケット名・endpoint を追加し、`vault/tests/test_api.py::TestVaultApiSpeakChatMessage` がローカル storage 前提の箇所（`media_root` 直読み）をストレージ API 経由に直す

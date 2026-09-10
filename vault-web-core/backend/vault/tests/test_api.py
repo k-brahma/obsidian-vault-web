@@ -5,16 +5,18 @@ SSE は ``response.streaming_content`` を結合して順序を確認する。
 """
 
 import json
+from datetime import UTC, datetime, timedelta
 
 import pytest
 from django.contrib.auth import get_user_model
 from django.test import Client
+from django.utils import timezone
 
 from vault import api as vault_api
 from vault.indexer import full_reindex
-from vault.models import ChatMessage, ChatThread, Note
+from vault.models import ChatMessage, ChatThread, Note, VoiceSession
 from vault.services import VaultBusyError, VaultPushError
-from vault.tests.conftest import unique_email
+from vault.tests.conftest import make_vault_config, unique_email
 
 
 @pytest.fixture
@@ -52,6 +54,10 @@ class TestVaultApiAuthentication:
             ('post', '/api/vault/capture/'),
             ('get', '/api/vault/chat/threads/'),
             ('post', '/api/vault/chat/threads/1/messages/1/speech/'),
+            # voice/tools/search/ は ElevenLabs からの Webhook なので JWT を持たない
+            # （共有秘密ヘッダで守る。ここには入れない）。
+            ('post', '/api/vault/voice/sessions/'),
+            ('get', '/api/vault/voice/credits/'),
         ],
     )
     def test_requires_bearer_token(self, client, db, method, path):
@@ -73,6 +79,7 @@ class TestVaultApiGetStatus:
         assert data['configured'] is True
         assert data['embedding_enabled'] is False
         assert data['speech_enabled'] is False
+        assert data['voice_enabled'] is False
         assert data['github_repo_url'] == 'https://github.com/example/vault'
 
     def test_reports_speech_enabled_when_elevenlabs_key_is_set(
@@ -84,6 +91,30 @@ class TestVaultApiGetStatus:
         data = client.get('/api/vault/status/', **auth_headers).json()
 
         assert data['speech_enabled'] is True
+
+    def test_reports_voice_enabled_when_all_three_settings_are_set(
+        self, client, auth_headers, vault_config, settings
+    ):
+        """キー・Agent ID・共有秘密がそろえば voice_enabled が true になることを確認する。"""
+        settings.ELEVENLABS_API_KEY = 'xi-test'
+        settings.ELEVENLABS_AGENT_ID = 'agent-test'
+        settings.VOICE_TOOL_SECRET = 'tool-secret'
+
+        data = client.get('/api/vault/status/', **auth_headers).json()
+
+        assert data['voice_enabled'] is True
+
+    def test_reports_voice_disabled_without_the_agent_id(
+        self, client, auth_headers, vault_config, settings
+    ):
+        """Agent ID が欠けていれば voice_enabled が false のままであることを確認する。"""
+        settings.ELEVENLABS_API_KEY = 'xi-test'
+        settings.ELEVENLABS_AGENT_ID = ''
+        settings.VOICE_TOOL_SECRET = 'tool-secret'
+
+        data = client.get('/api/vault/status/', **auth_headers).json()
+
+        assert data['voice_enabled'] is False
 
     def test_reports_null_before_first_sync(self, client, auth_headers, vault_config):
         """一度も同期していなければ head_commit などが null であることを確認する。"""
@@ -809,6 +840,255 @@ class TestVaultApiSpeakChatMessage:
 
         assert response.status_code == 404
 
+
+@pytest.fixture
+def voice_settings(settings):
+    """音声対話が有効になる 3 つの設定を入れる（conftest は空にしている）。"""
+    settings.ELEVENLABS_API_KEY = 'xi-test'
+    settings.ELEVENLABS_AGENT_ID = 'agent-test'
+    settings.VOICE_TOOL_SECRET = 'tool-secret'
+    return settings
+
+
+@pytest.fixture
+def fake_conversation_token(monkeypatch):
+    """ElevenLabs の会話トークン取得を固定値に差し替える。"""
+    monkeypatch.setattr(vault_api, 'fetch_conversation_token', lambda: 'tok-1')
+
+
+class TestVaultApiCreateVoiceSession:
+    def test_returns_the_connection_payload(
+        self, client, auth_headers, vault_config, voice_settings, fake_conversation_token, user
+    ):
+        """契約どおりのトークン・セッション・Agent ID を返すことを確認する。"""
+        response = client.post('/api/vault/voice/sessions/', **auth_headers)
+
+        data = response.json()
+        assert response.status_code == 200
+        assert set(data) == {'conversation_token', 'vault_session', 'expires_at', 'agent_id'}
+        assert data['conversation_token'] == 'tok-1'
+        assert data['agent_id'] == 'agent-test'
+        session = VoiceSession.objects.get(token=data['vault_session'])
+        assert session.user == user
+
+    def test_returns_503_when_voice_is_not_configured(
+        self, client, auth_headers, vault_config, settings
+    ):
+        """設定が欠けていれば 503 voice not configured を返すことを確認する。"""
+        settings.ELEVENLABS_AGENT_ID = ''
+
+        response = client.post('/api/vault/voice/sessions/', **auth_headers)
+
+        assert response.status_code == 503
+        assert response.json() == {'detail': 'voice not configured'}
+
+    def test_returns_502_and_creates_no_session_when_the_token_fails(
+        self, client, auth_headers, vault_config, voice_settings, monkeypatch
+    ):
+        """トークンを取れなければ 502 で、セッションも作らないことを確認する。"""
+
+        def _boom():
+            raise vault_api.VoiceSessionError('down')
+
+        monkeypatch.setattr(vault_api, 'fetch_conversation_token', _boom)
+
+        response = client.post('/api/vault/voice/sessions/', **auth_headers)
+
+        assert response.status_code == 502
+        assert response.json() == {'detail': 'voice session failed'}
+        assert not VoiceSession.objects.exists()
+
+    def test_returns_409_when_the_vault_is_not_configured(
+        self, client, auth_headers, vault_env, db, voice_settings, fake_conversation_token
+    ):
+        """vault 未設定なら 409 を返すことを確認する。"""
+        response = client.post('/api/vault/voice/sessions/', **auth_headers)
+
+        assert response.status_code == 409
+        assert response.json() == {'detail': 'vault not configured'}
+
+
+@pytest.fixture
+def fake_credits(monkeypatch):
+    """ElevenLabs の残高取得を固定値に差し替える（実 API は呼ばない）。"""
+    credits = {
+        'tier': 'starter',
+        'used': 10150,
+        'limit': 30000,
+        'remaining': 19850,
+        'resets_at': datetime(2026, 10, 10, 19, 23, 58, tzinfo=UTC),
+    }
+    monkeypatch.setattr(vault_api, 'fetch_credits', lambda: credits)
+    return credits
+
+
+class TestVaultApiGetVoiceCredits:
+    URL = '/api/vault/voice/credits/'
+
+    def test_returns_the_balance(self, client, auth_headers, vault_config, fake_credits):
+        """契約どおりの 5 項目で残高を返すことを確認する。"""
+        response = client.get(self.URL, **auth_headers)
+
+        data = response.json()
+        assert response.status_code == 200
+        assert set(data) == {'tier', 'used', 'limit', 'remaining', 'resets_at'}
+        assert data['tier'] == 'starter'
+        assert data['used'] == 10150
+        assert data['limit'] == 30000
+        assert data['remaining'] == 19850
+
+    def test_resets_at_is_iso_8601_utc(self, client, auth_headers, vault_config, fake_credits):
+        """resets_at を Z 付きの ISO 8601（UTC）で返すことを確認する。"""
+        data = client.get(self.URL, **auth_headers).json()
+
+        assert data['resets_at'] == '2026-10-10T19:23:58Z'
+
+    def test_returns_the_balance_without_a_vault_config(
+        self, client, auth_headers, vault_env, db, fake_credits
+    ):
+        """vault 未設定のユーザーでも 409 にせず残高を返すことを確認する。
+
+        読み上げ・音声対話の枠はサーバの API キーに紐づくもので、vault の
+        設定とは無関係のため（API_CONTRACT §5b-3）。
+        """
+        response = client.get(self.URL, **auth_headers)
+
+        assert response.status_code == 200
+        assert response.json()['remaining'] == 19850
+
+    def test_returns_503_when_the_api_key_is_missing(
+        self, client, auth_headers, vault_config, vault_env
+    ):
+        """ELEVENLABS_API_KEY が無ければ 503 speech not configured を返すことを確認する。"""
+        vault_env.ELEVENLABS_API_KEY = ''
+
+        response = client.get(self.URL, **auth_headers)
+
+        assert response.status_code == 503
+        assert response.json() == {'detail': 'speech not configured'}
+
+    def test_returns_502_when_elevenlabs_does_not_answer(
+        self, client, auth_headers, vault_config, monkeypatch
+    ):
+        """ElevenLabs が残高を返さなければ 502 credits unavailable を返すことを確認する。"""
+
+        def _boom():
+            raise vault_api.CreditsError('down')
+
+        monkeypatch.setattr(vault_api, 'fetch_credits', _boom)
+
+        response = client.get(self.URL, **auth_headers)
+
+        assert response.status_code == 502
+        assert response.json() == {'detail': 'credits unavailable'}
+
+
+class TestVaultApiVoiceToolSearch:
+    URL = '/api/vault/voice/tools/search/'
+
+    @pytest.fixture
+    def session_token(self, user, voice_settings):
+        """A のための有効な ``vault_session``。"""
+        return VoiceSession.objects.create(
+            user=user, token='session-a', expires_at=timezone.now() + timedelta(minutes=30)
+        ).token
+
+    def _search(self, client, token, query='alpha', secret='tool-secret'):
+        headers = {} if secret is None else {'HTTP_X_VAULT_TOOL_SECRET': secret}
+        return client.post(
+            self.URL,
+            data=json.dumps({'query': query, 'vault_session': token}),
+            content_type='application/json',
+            **headers,
+        )
+
+    def test_returns_results_without_a_jwt(self, client, indexed_vault, session_token):
+        """JWT 無しでも共有秘密とセッションだけで検索できることを確認する。"""
+        response = self._search(client, session_token)
+
+        data = response.json()
+        assert response.status_code == 200
+        assert data['count'] == len(data['results'])
+        assert data['count'] > 0
+        assert set(data['results'][0]) == {'note', 'heading', 'excerpt', 'path'}
+
+    def test_returns_notes_from_the_sessions_vault(self, client, indexed_vault, session_token):
+        """seed の架空ノートが結果に出ることを確認する。"""
+        data = self._search(client, session_token, query='beta').json()
+
+        assert '40_Knowledge/sample.md' in {result['path'] for result in data['results']}
+
+    def test_returns_an_empty_list_when_nothing_matches(self, client, indexed_vault, session_token):
+        """一致が無ければ空の結果を 200 で返すことを確認する。"""
+        response = self._search(client, session_token, query='該当しない語')
+
+        assert response.status_code == 200
+        assert response.json() == {'results': [], 'count': 0}
+
+    def test_caps_the_number_of_results(self, client, indexed_vault, session_token, voice_settings):
+        """VOICE_TOOL_RESULT_LIMIT を超える件数は返さないことを確認する。"""
+        voice_settings.VOICE_TOOL_RESULT_LIMIT = 1
+
+        data = self._search(client, session_token).json()
+
+        assert data['count'] <= 1
+
+    def test_returns_401_without_the_secret_header(self, client, indexed_vault, session_token):
+        """共有秘密ヘッダが無ければ 401 にすることを確認する。"""
+        response = self._search(client, session_token, secret=None)
+
+        assert response.status_code == 401
+        assert response.json() == {'detail': 'invalid tool secret'}
+
+    def test_returns_401_for_a_wrong_secret(self, client, indexed_vault, session_token):
+        """共有秘密が一致しなければ 401 にすることを確認する。"""
+        response = self._search(client, session_token, secret='tool-secre')
+
+        assert response.status_code == 401
+
+    def test_returns_404_for_an_unknown_session(self, client, indexed_vault, session_token):
+        """未知の vault_session は 404 にすることを確認する。"""
+        response = self._search(client, 'nope')
+
+        assert response.status_code == 404
+        assert response.json() == {'detail': 'voice session not found'}
+
+    def test_returns_404_for_an_expired_session(self, client, indexed_vault, user, voice_settings):
+        """失効した vault_session は 404 にすることを確認する。"""
+        VoiceSession.objects.create(
+            user=user, token='old', expires_at=timezone.now() - timedelta(minutes=1)
+        )
+
+        response = self._search(client, 'old')
+
+        assert response.status_code == 404
+
+    def test_returns_409_when_the_vault_is_not_configured(
+        self, client, other_user, vault_env, voice_settings
+    ):
+        """設定を消された後のセッションは 409 になることを確認する。"""
+        VoiceSession.objects.create(
+            user=other_user, token='no-config', expires_at=timezone.now() + timedelta(minutes=30)
+        )
+
+        response = self._search(client, 'no-config')
+
+        assert response.status_code == 409
+        assert response.json() == {'detail': 'vault not configured'}
+
+    def test_does_not_return_notes_of_another_user(
+        self, client, indexed_vault, other_user, bare_repo, voice_settings
+    ):
+        """他ユーザーのセッションで自分（A）のノートが返らないことを確認する。"""
+        make_vault_config(other_user, bare_repo)
+        VoiceSession.objects.create(
+            user=other_user, token='session-b', expires_at=timezone.now() + timedelta(minutes=30)
+        )
+
+        response = self._search(client, 'session-b')
+
+        assert response.status_code == 200
+        assert response.json() == {'results': [], 'count': 0}
 
 
 class TestVaultApiFindBacklinks:

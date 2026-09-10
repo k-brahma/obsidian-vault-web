@@ -25,12 +25,15 @@ backend（Django Ninja）と frontend（SvelteKit）を別々に作るための�
   "chunk_count": 9800,
   "embedding_enabled": true,
   "speech_enabled": true,
+  "voice_enabled": true,
   "github_repo_url": "https://github.com/your-name/your-vault",
   "configured": true
 }
 ```
 
 `speech_enabled` は読み上げ（ElevenLabs）が使えるか（`ELEVENLABS_API_KEY` の有無）。frontend はこれが `false` なら読み上げボタンを出さない。
+
+`voice_enabled` は音声対話（§5b）が使えるか（`ELEVENLABS_API_KEY` / `ELEVENLABS_AGENT_ID` / `VOICE_TOOL_SECRET` がすべて設定済み）。frontend はこれが `false` なら `/voice` で「未設定」の案内を出し、開始ボタンを出さない。
 
 `configured` が `false`（設定なし）のときは他の値は `null` / 0 で返す（status だけは 409 にしない）。`last_synced_at` / `last_indexed_at` / `head_commit` は一度も同期していなければ `null`。
 
@@ -274,6 +277,114 @@ assistant 発言の読み上げ音声を返す。body なし。
 - 503: `{"detail": "speech not configured"}`（`ELEVENLABS_API_KEY` 未設定。保存済みの音声があればそれを返す）
 - レート制限は `THROTTLE_VAULT_SPEECH_RATE`（PROD 既定 `20/m`）。
 
+## 5b. 音声対話（ElevenLabs Agents）
+
+AI コンシェルジュに**声で**質問し、声で答えを聞く。音声の送受信・音声認識・発話・割り込みは ElevenLabs の Agent（Conversational AI）と公式 JavaScript SDK（`@elevenlabs/client`、WebRTC）が担う。backend の責務は次の 2 つだけ。
+
+1. **接続トークンの発行**（§5b-1）: API キーをブラウザに出さず、短命の会話トークンを Agent から取得して渡す
+2. **検索ツールの Webhook**（§5b-2）: Agent の LLM が「vault を検索する」ツールを呼んだとき、そのユーザーの vault を §5 と同じハイブリッド検索で引いて返す
+
+回答文は Agent 側の LLM が組み立てる（backend の Anthropic は使わない）。**Agent は読み取り専用**で、vault への書き込みツールは持たせない。
+
+### 利用者の特定（マルチテナント）
+
+Webhook には JWT が付かないので、**どのユーザーの vault を引くか**を別に決める必要がある。
+
+- backend はトークン発行時に、そのユーザーに紐づく使い捨ての `vault_session`（推測不能なランダム文字列、既定 30 分で失効）を作る
+- frontend は SDK の `dynamicVariables: { vault_session }` でそれを Agent に渡す
+- Agent のツール定義で、Webhook の body `vault_session` を dynamic variable から埋める（LLM が値を作らない）
+- Webhook は共有秘密ヘッダ `X-Vault-Tool-Secret`（ElevenLabs の workspace secret に登録した `VOICE_TOOL_SECRET`）で**呼び出し元が ElevenLabs であること**を確かめ、`vault_session` で**誰の vault か**を決める
+
+### `POST /api/vault/voice/sessions/`（§5b-1）
+
+音声対話を 1 回始めるための接続情報を返す。body なし。JWT 必須。
+
+```json
+{
+  "conversation_token": "eyJ…",
+  "vault_session": "Q3fK…",
+  "expires_at": "2026-09-10T12:30:00Z",
+  "agent_id": "agent_…"
+}
+```
+
+- `conversation_token` は ElevenLabs `GET /v1/convai/conversation/token?agent_id=…` の `token`（WebRTC 用。ElevenLabs 側の有効期限に従い、発行後すぐ接続に使うこと）
+- `vault_session` は §5b-2 の Webhook がユーザーを特定するための値。`expires_at` を過ぎると 404 になる
+- frontend は `Conversation.startSession({ conversationToken, connectionType: 'webrtc', dynamicVariables: { vault_session } , …callbacks })` で接続する
+- 409: vault 未設定（§7）
+- 502: `{"detail": "voice session failed"}`（ElevenLabs がトークンを返さなかった）
+- 503: `{"detail": "voice not configured"}`（`voice_enabled` が false）
+- レート制限は `THROTTLE_VAULT_VOICE_RATE`（PROD 既定 `10/m`）。Agent の会話時間は分単位の課金なので、`VOICE_MAX_DURATION_SECONDS`（既定 300）を Agent 側の会話上限とし、利用者の無音が `VOICE_SILENCE_END_CALL_SECONDS`（既定 90）続いたら Agent 側で会話を終える
+- **中断は接続を切る。** frontend の「中断」は `endSession()` で会話を終え（切っている間は課金されない）、画面の発言と通話時間だけ残す。「再開」は新しい会話を始め、`overrides.agent.firstMessage` で挨拶を省き、`sendContextualUpdate` で直前の発言（最大 8 件）を Agent に渡す。そのため Agent は `platform_settings.overrides` で `first_message` の上書きを許可しておく（`setup_voice_agent` が設定する）
+
+### `GET /api/vault/voice/credits/`（§5b-3、残クレジット）
+
+ElevenLabs のクレジット残高を返す。JWT 必須。body なし。**会話は分単位で消費する**（2026-09-10 実測で約 730 クレジット/分）ので、利用者が試す前と後に残高を見られるようにする。
+
+```json
+{
+  "tier": "starter",
+  "used": 10150,
+  "limit": 30000,
+  "remaining": 19850,
+  "resets_at": "2026-10-10T19:23:58Z"
+}
+```
+
+- 値は **サーバの API キー（`ELEVENLABS_API_KEY`）の残高**。マルチテナントでも全利用者に同じ値が出る（運用者の枠を共有しているため）。個人情報ではないので全ログインユーザーに返してよい
+- ElevenLabs の `GET /v1/user/subscription` をその場で読む（`character_count` = 使用量、`character_limit` = 上限、`next_character_count_reset_unix` = リセット）。キャッシュしない。利用者は会話の直後に「今ので何クレジット減ったか」を見たいので、古い値を返さない
+- vault 未設定でも返す（409 にしない。読み上げ・音声対話の枠は vault と無関係）
+- 502: `{"detail": "credits unavailable"}`（ElevenLabs が返さなかった）
+- 503: `{"detail": "speech not configured"}`（`ELEVENLABS_API_KEY` 未設定。§5 の読み上げと同じ detail）
+- レート制限は `THROTTLE_VAULT_CREDITS_RATE`（PROD 既定 `30/m`）
+- frontend（`/voice`）は、ページを開いたときと**会話が終わった 3 秒後**に読み、「残り N / M（リセット M/D）」を出す。両方の値があれば「この会話で −N」も出す
+
+### `POST /api/vault/voice/tools/search/`（§5b-2、ElevenLabs からの Webhook）
+
+**JWT 認証なし。** ElevenLabs の Agent が呼ぶ。frontend は使わない。
+
+リクエスト:
+
+```
+X-Vault-Tool-Secret: <VOICE_TOOL_SECRET>
+Content-Type: application/json
+
+{"query": "先週の打合せで決めたこと", "vault_session": "Q3fK…"}
+```
+
+レスポンス 200:
+
+```json
+{
+  "results": [
+    {"note": "2026-09-03 打合せ", "heading": "決定事項", "excerpt": "……（最大 400 文字）", "path": "00_Inbox/Meetings/2026-09-03.md"},
+    …
+  ],
+  "count": 3
+}
+```
+
+- 検索は §5 の `retrieve_sources`（ハイブリッド検索）と同じ。件数は `VOICE_TOOL_RESULT_LIMIT`（既定 5）、`excerpt` はチャンク本文を `VOICE_TOOL_EXCERPT_CHARS`（既定 400）で文末切り。読み上げ前提なので Markdown 記号は §5 の読み上げと同じ要領で落とす（`speech_text` を再利用してよい）
+- `heading` は Markdown の `#` を外した見出しテキスト（無ければ `null`）
+- 一致が無ければ `{"results": [], "count": 0}`（200）
+- 401: `{"detail": "invalid tool secret"}`（ヘッダ無し・不一致。比較は定数時間）
+- 404: `{"detail": "voice session not found"}`（未知・失効・削除済みの `vault_session`）
+- 409: vault 未設定（セッション発行後に設定を消した場合）
+- 422: body 不正（ninja の既定）
+
+### Agent とツールの作成（`manage.py setup_voice_agent`）
+
+Agent・ツール・secret は管理画面で手作りせず、コマンドで作る（再現できる形にする）。
+
+```bash
+python manage.py setup_voice_agent --tool-url https://<backend の公開 URL>/api/vault/voice/tools/search/
+```
+
+- workspace secret `vault-web-tool-secret`（値は `VOICE_TOOL_SECRET`）、webhook ツール `search_vault`、Agent `vault-web concierge` を**名前で探して無ければ作り、あれば更新**する（何度実行しても同じ状態になる）
+- Agent は `platform_settings.auth.enable_auth = true`（トークン無しでは接続できない）、言語 `ja`、声 `ELEVENLABS_VOICE_ID`、TTS モデル `eleven_flash_v2_5`、LLM `VOICE_AGENT_LLM`（既定 `gemini-2.5-flash`）、会話上限 `VOICE_MAX_DURATION_SECONDS`
+- system prompt は `core/ai_prompts/templates/vault/voice_agent_system.txt`。「vault に関する質問には必ず `search_vault` を呼んでから答える」「声で聞いて分かる長さ（2〜3 文）で答える」「出典のノート名を口頭で添える」「コードや URL は読まない」
+- 新規作成したときは `ELEVENLABS_AGENT_ID=agent_…` を表示するので `.env` に書く（キーや secret の値は表示しない）
+
 ## 6. frontend の画面と API の対応
 
 | 画面 | 用途 | 使う API |
@@ -283,9 +394,10 @@ assistant 発言の読み上げ音声を返す。body なし。
 | `/vault/note?path=…` | ノート単体表示（検索結果・チャット出典からの遷移先） | `GET notes/`, `GET resolve/` |
 | `/search` | キーワード検索 | `GET search/` |
 | `/chat` と `/chat/[id]` | AI コンシェルジュ | `chat/threads/*` |
+| `/voice` | 音声対話（話す / 止める、会話の文字表示） | `POST voice/sessions/` + ElevenLabs SDK（WebRTC） |
 | `/settings/account` | 既存（アカウント・MFA） | 既存 |
 
-ナビ: 保存 / ノート / 検索 / AI相談（`nav.capture` / `nav.vault` / `nav.search` / `nav.chat`）。
+ナビ: 保存 / ノート / 検索 / AI相談 / 音声（`nav.capture` / `nav.vault` / `nav.search` / `nav.chat` / `nav.voice`）。
 右上の「同期」ボタン（または `/vault` 内）で `POST sync/` を呼び、結果をトーストで出す。
 
 ## 7. ユーザーごとの vault 設定（マルチテナント）

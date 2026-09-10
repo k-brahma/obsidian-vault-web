@@ -33,6 +33,7 @@ class StatusSchema(Schema):
     chunk_count: int = 0
     embedding_enabled: bool = False
     speech_enabled: bool = False
+    voice_enabled: bool = False
     github_repo_url: str | None = None
     configured: bool
 
@@ -159,6 +160,63 @@ class ThreadDetailSchema(Schema):
 
 class ChatSendSchema(Schema):
     message: str
+
+
+# ---------------------------------------------------------------------------
+# 音声対話（API_CONTRACT §5b）
+# ---------------------------------------------------------------------------
+class VoiceSessionSchema(Schema):
+    """``POST /voice/sessions/`` の応答。
+
+    ``conversation_token`` は ElevenLabs の WebRTC 接続に使う短命トークン、
+    ``vault_session`` は Webhook が利用者を特定するための使い捨ての値。
+    **API キーも共有秘密もここには含めない。**
+    """
+
+    conversation_token: str
+    vault_session: str
+    expires_at: datetime
+    agent_id: str
+
+
+class VoiceToolSearchSchema(Schema):
+    """``POST /voice/tools/search/`` の入力（ElevenLabs の Agent が送る）。
+
+    ``query`` は Agent の LLM が組み立て、``vault_session`` は dynamic variable
+    から埋まる（LLM に値を作らせない）。
+    """
+
+    query: str
+    vault_session: str
+
+
+class VoiceToolResultSchema(Schema):
+    """Agent が読み上げる 1 件分の検索結果（Markdown 記号は落としてある）。"""
+
+    note: str
+    heading: str | None = None
+    excerpt: str
+    path: str
+
+
+class VoiceToolResponseSchema(Schema):
+    results: list[VoiceToolResultSchema]
+    count: int
+
+
+class VoiceCreditsSchema(Schema):
+    """``GET /voice/credits/`` の応答（API_CONTRACT §5b-3）。
+
+    サーバの ``ELEVENLABS_API_KEY`` の枠の残高で、利用者ごとには分かれない。
+    ``remaining`` は ``limit - used``（負にはしない）、``resets_at`` は枠が
+    戻る時刻（UTC）。**キーそのものは含めない。**
+    """
+
+    tier: str
+    used: int
+    limit: int
+    remaining: int
+    resets_at: datetime
 
 
 # ---------------------------------------------------------------------------

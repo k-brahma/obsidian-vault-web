@@ -30,7 +30,15 @@ from vault import services as vault_services
 from vault import signals as vault_signals
 from vault.indexer import full_reindex, sync_and_index
 from vault.migration_helpers import AmbiguousVaultOwnerError, assign_legacy_rows
-from vault.models import ChatMessage, ChatThread, Note, NoteChunk, SyncState, VaultConfig
+from vault.models import (
+    ChatMessage,
+    ChatThread,
+    Note,
+    NoteChunk,
+    SyncState,
+    VaultConfig,
+    VoiceSession,
+)
 from vault.services import (
     TRASH_NAME_SEPARATOR,
     VaultBusyError,
@@ -205,6 +213,30 @@ class TestVaultIsolationBetweenUsers:
         )
 
         assert response.status_code == 404
+
+    def test_voice_tool_search_never_reaches_another_users_notes(
+        self, client, other_user, indexed_vault, other_indexed_vault, settings
+    ):
+        """B の vault_session で A のノートが返らないことを確認する。
+
+        音声対話の Webhook は JWT を持たず、``vault_session`` だけで利用者を
+        決める。ここが破れると他人の vault を丸ごと読み上げられてしまう。
+        """
+        settings.VOICE_TOOL_SECRET = 'tool-secret'
+        VoiceSession.objects.create(
+            user=other_user, token='session-b', expires_at=timezone.now() + timedelta(minutes=30)
+        )
+
+        response = client.post(
+            '/api/vault/voice/tools/search/',
+            data=json.dumps({'query': 'alpha', 'vault_session': 'session-b'}),
+            content_type='application/json',
+            HTTP_X_VAULT_TOOL_SECRET='tool-secret',
+        )
+
+        data = response.json()
+        assert response.status_code == 200
+        assert {result['path'] for result in data['results']} == {'40_Knowledge/other.md'}
 
     def test_config_returns_only_the_callers_settings(
         self, client, other_auth_headers, vault_config, other_service

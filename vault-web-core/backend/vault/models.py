@@ -310,3 +310,30 @@ class ChatMessage(models.Model):
     def has_audio(self) -> bool:
         """読み上げ音声を保存済みか（API の ``has_audio``）。"""
         return bool(self.audio)
+
+
+class VoiceSession(models.Model):
+    """Webhook がユーザーを特定するための使い捨てセッション。
+
+    API キーも JWT も持たない ElevenLabs からの呼び出しを、このトークンで
+    「誰の vault か」に結びつける。``POST /api/vault/voice/sessions/`` が 1 回の
+    会話につき 1 本発行し、frontend が SDK の dynamic variable として Agent に
+    渡す。Agent の検索ツールはその値を Webhook の body に載せて返してくる。
+
+    - 推測されると他人の vault を引かれるので、値は ``secrets.token_urlsafe``
+    - 会話 1 回分より少し長い ``VOICE_SESSION_TTL_MINUTES`` で失効させる
+    - 失効した行は次の発行のついでに掃除する（行数を無限に増やさない）
+    """
+
+    user = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.CASCADE, related_name='vault_voice_sessions'
+    )
+    token = models.CharField(max_length=64, unique=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'VoiceSession({self.user_id})'

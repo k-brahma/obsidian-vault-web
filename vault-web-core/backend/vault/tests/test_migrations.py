@@ -18,12 +18,23 @@ from vault.migration_helpers import AmbiguousVaultOwnerError
 from vault.tests.conftest import unique_email
 from vault.validators import DEFAULT_GIT_AUTHOR_EMAIL
 
-LATEST = ('vault', '0004_fix_legacy_git_author_email')
 LEGACY = ('vault', '0001_initial')
 BEFORE_AUTHOR_FIX = ('vault', '0003_git_author_email_default')
 
 #: 0004 が置き換える旧既定値。
 LEGACY_GIT_AUTHOR_EMAIL = 'vault-web@localhost'
+
+
+def latest_target():
+    """``vault`` の最新 migration を graph から取る。
+
+    固定値で書くと migration を足すたびに古い状態へ戻すことになり、**その後の
+    テストが存在しないテーブルを引いて壊れる**（ユーザー削除の cascade など）。
+    追随を忘れないよう、名前ではなく leaf node から決める。
+    """
+    executor = MigrationExecutor(connection)
+    executor.loader.build_graph()
+    return executor.loader.graph.leaf_nodes('vault')[0]
 
 
 def _migrate(target):
@@ -40,7 +51,7 @@ def at_legacy_schema(django_db_setup, django_db_blocker):
     """0001 まで巻き戻した状態を作り、テスト後に必ず最新まで戻す。"""
     with django_db_blocker.unblock():
         yield _migrate(LEGACY)
-        _migrate(LATEST)
+        _migrate(latest_target())
 
 
 @pytest.fixture
@@ -48,7 +59,7 @@ def before_author_fix(django_db_setup, django_db_blocker):
     """0003（author の既定値を直す前）まで戻し、テスト後に最新まで戻す。"""
     with django_db_blocker.unblock():
         yield _migrate(BEFORE_AUTHOR_FIX)
-        _migrate(LATEST)
+        _migrate(latest_target())
 
 
 def _seed_legacy_rows(apps, *, notes: int) -> None:
@@ -92,7 +103,7 @@ class TestMultitenantMigration:
         )
         _seed_legacy_rows(at_legacy_schema, notes=3)
 
-        apps = _migrate(LATEST)
+        apps = _migrate(latest_target())
 
         note_model = apps.get_model('vault', 'Note')
         chunk_model = apps.get_model('vault', 'NoteChunk')
@@ -118,7 +129,7 @@ class TestMultitenantMigration:
 
         try:
             with pytest.raises(AmbiguousVaultOwnerError):
-                _migrate(LATEST)
+                _migrate(latest_target())
 
             # 例外で止まったので索引は手つかずのまま残っている
             assert note_model.objects.count() == 2
@@ -126,7 +137,7 @@ class TestMultitenantMigration:
             # 先に行を消してから最新スキーマへ。ユーザー削除は cascade で
             # vault_vaultconfig を参照するため、スキーマを戻した後に行う。
             _cleanup_vault_tables()
-            _migrate(LATEST)
+            _migrate(latest_target())
             django_user_model.objects.filter(id__in=[first.id, second.id]).delete()
 
 
@@ -155,7 +166,7 @@ class TestLegacyGitAuthorEmailMigration:
             user_id=custom_user.id, git_author_email='me@example.org'
         )
 
-        apps = _migrate(LATEST)
+        apps = _migrate(latest_target())
 
         config_model = apps.get_model('vault', 'VaultConfig')
         try:

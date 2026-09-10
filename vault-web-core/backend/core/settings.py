@@ -388,6 +388,45 @@ ELEVENLABS_MODEL_ID = config('ELEVENLABS_MODEL_ID', default='eleven_flash_v2_5')
 # 1 発言あたりの読み上げ文字数の上限（文字数課金の暴走防止。超えた分は文末で切る）
 ELEVENLABS_MAX_CHARS = config('ELEVENLABS_MAX_CHARS', default=2000, cast=int)
 
+# ---------------------------------------------------------------------------
+# 音声対話（ElevenLabs Agents / Conversational AI。API_CONTRACT §5b）
+#
+# 読み上げ（TTS）と違い、こちらは ElevenLabs 側の Agent が音声認識・LLM・発話を
+# すべて担う。backend は「接続トークンを渡す」ことと「Agent の検索ツールの
+# Webhook を受ける」ことしかしない。3 つの値（API キー・Agent ID・共有秘密）が
+# そろって初めて有効になり、`/api/vault/status/` の ``voice_enabled`` が True に
+# なる。Agent・ツール・secret は `manage.py setup_voice_agent` で作る。
+# ---------------------------------------------------------------------------
+# `manage.py setup_voice_agent` が作成した Agent の ID（agent_...）。
+ELEVENLABS_AGENT_ID = config('ELEVENLABS_AGENT_ID', default='')
+# Webhook の共有秘密。ElevenLabs の workspace secret に同じ値を登録し、Agent は
+# これを ``X-Vault-Tool-Secret`` ヘッダで送る。JWT を持たない Webhook が
+# 「呼び出し元は本当に ElevenLabs か」を確かめる唯一の材料なので、推測不能な
+# 値にする。生成例:
+#   python -c "import secrets; print(secrets.token_urlsafe(32))"
+VOICE_TOOL_SECRET = config('VOICE_TOOL_SECRET', default='')
+# 使い捨て ``vault_session`` の有効期間（分）。Webhook はこのトークンだけで
+# 「誰の vault か」を決めるので、会話 1 回分より少し長い程度に留める。
+VOICE_SESSION_TTL_MINUTES = config('VOICE_SESSION_TTL_MINUTES', default=30, cast=int)
+# Webhook が Agent に返すノート件数と 1 件あたりの抜粋文字数。読み上げ前提なので
+# 多すぎても聞けないうえ、Agent の LLM のトークン課金にも効く。
+VOICE_TOOL_RESULT_LIMIT = config('VOICE_TOOL_RESULT_LIMIT', default=5, cast=int)
+VOICE_TOOL_EXCERPT_CHARS = config('VOICE_TOOL_EXCERPT_CHARS', default=400, cast=int)
+# Agent が使う LLM（ElevenLabs 側の課金に乗る）。安く速いものを既定にする。
+VOICE_AGENT_LLM = config('VOICE_AGENT_LLM', default='gemini-2.5-flash')
+# Agent の 1 回の返答のトークン上限。声で聞ける長さ（2〜3 文）に収める保険で、
+# 本文の長さは system prompt で指示する。LLM のトークン課金の上限にもなる。
+VOICE_AGENT_MAX_TOKENS = config('VOICE_AGENT_MAX_TOKENS', default=400, cast=int)
+# 利用者が黙っているときに Agent が「まだいらっしゃいますか」と呼びかけるまでの秒数。
+# ElevenLabs の既定 7 秒だと、考えている間や「中断」中に何度も呼びかけてくる。
+VOICE_TURN_TIMEOUT_SECONDS = config('VOICE_TURN_TIMEOUT_SECONDS', default=300, cast=int)
+# 利用者の無音がこの秒数続いたら ElevenLabs 側で会話を終える（-1 で無効）。会話は
+# 分単位の課金なので、タブを開いたまま席を外しても分数が減り続けないようにする。
+VOICE_SILENCE_END_CALL_SECONDS = config('VOICE_SILENCE_END_CALL_SECONDS', default=90, cast=int)
+# 1 回の会話の上限（秒）。ElevenLabs の会話は分単位の課金なので、切り忘れた
+# タブが延々と課金され続けないように Agent 側の上限として設定する。
+VOICE_MAX_DURATION_SECONDS = config('VOICE_MAX_DURATION_SECONDS', default=300, cast=int)
+
 # File Upload Settings
 MAX_UPLOAD_SIZE = config('MAX_UPLOAD_SIZE', default=10485760, cast=int)  # 10MB default
 
@@ -502,6 +541,16 @@ THROTTLE_VAULT_CHAT_RATE = config(
 # 読み上げは ElevenLabs の文字数課金につながるため、チャットと同じ上限を置く。
 THROTTLE_VAULT_SPEECH_RATE = config(
     'THROTTLE_VAULT_SPEECH_RATE', default='20/m' if ENV == 'PROD' else ''
+)
+# 音声対話の開始は ElevenLabs Agent の分単位課金につながる。1 回の会話ごとに
+# 1 度しか呼ばれない endpoint なので、読み上げより厳しめでよい。
+THROTTLE_VAULT_VOICE_RATE = config(
+    'THROTTLE_VAULT_VOICE_RATE', default='10/m' if ENV == 'PROD' else ''
+)
+# 残クレジットの参照は ElevenLabs を読むだけで課金されないが、キャッシュしないので
+# 呼ばれた回数だけ外へ出ていく。画面は会話の前後に叩くため、他より緩めにする。
+THROTTLE_VAULT_CREDITS_RATE = config(
+    'THROTTLE_VAULT_CREDITS_RATE', default='30/m' if ENV == 'PROD' else ''
 )
 
 # ---------------------------------------------------------------------------

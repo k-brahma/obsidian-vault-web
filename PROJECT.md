@@ -239,6 +239,7 @@ vault-web/
 - `NoteChunk` — 見出し単位のチャンク。`note` FK、`ordinal`、`heading`、`content`、`embedding`（pgvector、1536 次元。embedding 未生成なら NULL）
 - `SyncState` — ユーザーごとに 1 行。`head_commit`、`last_synced_at`、`last_indexed_at`
 - `ChatThread` / `ChatMessage` — AI 相談スレッド（ユーザー単位で複数）。`ChatMessage.sources` に根拠ノートを JSON で持つ
+- `VoiceSession` — 音声対話の使い捨てトークン（`user`、`token`、`expires_at`）。API キーも JWT も持たない ElevenLabs からの Webhook を「誰の vault か」に結びつける唯一の手段
 
 ### 削除と排他の規則
 
@@ -272,8 +273,12 @@ vault-web/
 |---|---|---|
 | AI 相談（RAG） | `POST /api/vault/chat/threads/{id}/messages/` | SSE。最初に `sources`、続いて `delta`。読むだけ（副作用なし） |
 | 読み上げ（TTS） | `POST /api/vault/chat/threads/{id}/messages/{message_id}/speech/` | ElevenLabs。発言ごとに 1 回だけ合成し `ChatMessage.audio`（非公開ストレージ）に保存、以後はそれを返す。`ELEVENLABS_API_KEY` が空なら無効 |
+| 残クレジット | `GET /api/vault/voice/credits/` | ElevenLabs の `GET /v1/user/subscription` をその場で読み、`tier` / `used` / `limit` / `remaining` / `resets_at` を返す。**キャッシュしない**（会話直後に「今ので何クレジット減ったか」を見るため、古い値を返さない）。値はサーバの `ELEVENLABS_API_KEY` の枠なので全利用者に同じ。vault 未設定でも返す。レート制限は `THROTTLE_VAULT_CREDITS_RATE`（PROD 既定 `30/m`） |
+| 音声対話 | `POST /api/vault/voice/sessions/` + `POST /api/vault/voice/tools/search/` | ElevenLabs Agents（Conversational AI）。音声認識・回答生成・発話は Agent 側。backend は接続トークンの発行と、Agent の検索ツールの Webhook だけを担う。3 つの設定（`ELEVENLABS_API_KEY` / `ELEVENLABS_AGENT_ID` / `VOICE_TOOL_SECRET`）がそろって有効。会話は分単位の課金なので、「中断」は接続を切り、利用者の無音が `VOICE_SILENCE_END_CALL_SECONDS` 秒続いたら Agent 側で会話を終える（API_CONTRACT §5b） |
 
 system prompt は `core/ai_prompts/templates/vault/concierge_system.txt`。根拠ノートを `[[ノート名#見出し]]` で示すよう指示する。
+
+音声対話（`vault/voice_service.py`）の backend の責務は 2 つだけ。(1) API キーをブラウザに出さないための会話トークン取得、(2) Agent が「vault を検索する」ツールを呼んだときの Webhook。Webhook には JWT が付かないので、共有秘密ヘッダ `X-Vault-Tool-Secret` で**呼び出し元が ElevenLabs であること**を、使い捨ての `vault_session`（`vault.VoiceSession`、既定 30 分で失効）で**誰の vault か**を決める。検索は AI 相談と同じハイブリッド検索で、結果は `speech_text` で読み上げ向けに整える。Agent・検索ツール・workspace secret は `manage.py setup_voice_agent` で作る（system prompt は `core/ai_prompts/templates/vault/voice_agent_system.txt`）。ElevenLabs の workspace 管理 API は `vault/elevenlabs_admin.py` に閉じている。
 
 読み上げ（`vault/speech_service.py`）は Markdown を平文にしてから ElevenLabs に渡す（wikilink はノート名だけ、コードブロックは読まない、記号は除去、`ELEVENLABS_MAX_CHARS` で文末切り）。声は `ELEVENLABS_VOICE_ID`（既定は無料プランでも使える premade の "Sarah"。日本語ネイティブのライブラリ音声 "Aya" などは有料プランが要る）で、言語はモデル（`ELEVENLABS_MODEL_ID`、既定 `eleven_flash_v2_5`）が担う。音声ファイルは `STORAGES['vault_audio']`（`vault/storage.py`、既定 `MEDIA_ROOT/private/`）に置き、URL では配信しない（DEBUG の media 配信からも除外、`core/urls.py`）。本番で R2 / S3 に置くときはこのエイリアスの BACKEND を差し替える。
 
@@ -284,6 +289,7 @@ system prompt は `core/ai_prompts/templates/vault/concierge_system.txt`。根�
 - `/vault/note?path=…` — ノート単体表示（検索結果・AI 出典からの遷移先）
 - `/search` — キーワード検索
 - `/chat`, `/chat/[id]` — AI コンシェルジュ（スレッド一覧・会話）
+- `/voice` — 音声対話（話す / 止める、会話の文字表示）。ElevenLabs の JavaScript SDK（WebRTC）で接続する。`status` の `voice_enabled` が `false` なら「未設定」の案内だけ出す
 - `/settings/account` — アカウント・MFA（既存）
 - `/settings/vault` — vault の接続設定（リポジトリ URL・branch・Deploy Key の生成と接続テスト）
 
@@ -355,13 +361,34 @@ FIELD_ENCRYPTION_KEY=...      # Fernet key（MFA secret と Deploy Key の暗号
 
 読み上げの任意設定: `ELEVENLABS_VOICE_ID`（既定 `EXAVITQu4vr4xnSDxMaL` = premade "Sarah"。日本語音声 "Aya" `MXKtCrra8fvlDUbfKUT1` は有料プランのみ）、`ELEVENLABS_MODEL_ID`（既定 `eleven_flash_v2_5`）、`ELEVENLABS_MAX_CHARS`（既定 2000）。
 
+### 音声対話（`/voice`）の設定
+
+音声対話は次の 3 つがそろって初めて有効になる（1 つでも空なら `status` の `voice_enabled` が `false`）。
+
+- `ELEVENLABS_API_KEY` — 読み上げと共通
+- `ELEVENLABS_AGENT_ID` — `setup_voice_agent` が作った Agent の id（`agent_…`）
+- `VOICE_TOOL_SECRET` — Webhook の共有秘密。`python -c "import secrets; print(secrets.token_urlsafe(32))"` で作る
+
+**課金の目安（2026-09-10 実測）**: 会話は分単位でクレジットを消費し、**約 730 クレジット/分**だった（質問 1 往復で 400〜700）。無料プランは 10,000 クレジット/月なので実質 13 分ほどで尽きる。放置対策として `VOICE_MAX_DURATION_SECONDS`（会話全体の上限）と `VOICE_SILENCE_END_CALL_SECONDS`（無音での自動終了）を必ず入れておく。frontend の「中断」も接続を切る実装にしてある（切っている間は課金されない）。
+
+任意設定: `VOICE_SESSION_TTL_MINUTES`（既定 30）、`VOICE_TOOL_RESULT_LIMIT`（既定 5）、`VOICE_TOOL_EXCERPT_CHARS`（既定 400）、`VOICE_AGENT_LLM`（既定 `gemini-2.5-flash`）、`VOICE_MAX_DURATION_SECONDS`（既定 300。会話は分単位の課金なので必ず上限を置く）、`VOICE_TURN_TIMEOUT_SECONDS`（既定 300。黙っていても Agent が呼びかけない間隔）、`VOICE_SILENCE_END_CALL_SECONDS`（既定 90。無音が続いたら会話を終える）、`VOICE_AGENT_MAX_TOKENS`（既定 400）、`THROTTLE_VAULT_VOICE_RATE`（PROD 既定 `10/m`）、`THROTTLE_VAULT_CREDITS_RATE`（残クレジット参照。PROD 既定 `30/m`）。
+
+Agent・検索ツール・workspace secret はコマンドで作る（名前で探して無ければ作り、あれば更新するので何度実行してもよい）:
+
+```bash
+docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec backend \
+  python manage.py setup_voice_agent --tool-url https://<公開 URL>/api/vault/voice/tools/search/
+```
+
+`--tool-url` は **ElevenLabs がインターネットから到達できる URL** でなければならない。ローカルでは別ターミナルで `cloudflared tunnel --url http://localhost:19800 --http-host-header localhost` を起動して一時 URL（`https://xxxx.trycloudflare.com`）を作り、その URL に `/api/vault/voice/tools/search/` を付けて渡す。`--http-host-header localhost` は必須（無いと backend の `ALLOWED_HOSTS` で 400 になる）。トンネルの URL は起動のたびに変わるので、起動し直したら `setup_voice_agent` も再実行してツールの URL を更新する。新規作成時は `ELEVENLABS_AGENT_ID=agent_…` が表示されるので `.env` に書いて backend を作り直す（キーや secret の値は表示されない）。
+
 vault の接続情報（リポジトリ URL・branch・commit author・Deploy Key）は `.env` に**書かない**。
 画面で設定して DB（`vault.VaultConfig`）に入る。サーバ側の vault 関連設定は次のものだけ:
 
 - `VAULT_DATA_DIR` — clone・鍵・ロックを置く親ディレクトリ（compose が `/vault-data` を渡す）
 - `VAULT_ALLOWED_GIT_HOSTS` — clone を許可する git ホスト（既定 `github.com,gitlab.com,bitbucket.org,codeberg.org`）。自前の git ホストを使うときだけ足す
 - `VAULT_ALLOW_LOCAL_REPOS` — ローカルパスの clone 元を許すか（既定 `False`）。テスト専用の逃げ道で、**本番では有効化しない**
-- `THROTTLE_VAULT_CONFIG_RATE` / `THROTTLE_VAULT_SYNC_RATE` / `THROTTLE_VAULT_CAPTURE_RATE` / `THROTTLE_VAULT_CHAT_RATE` / `THROTTLE_VAULT_SPEECH_RATE` — 鍵生成・接続テスト / 同期 / クイックメモ / チャット送信 / 読み上げのレート制限（PROD 既定 `10/m` / `6/m` / `10/m` / `20/m` / `20/m`、それ以外は無効）
+- `THROTTLE_VAULT_CONFIG_RATE` / `THROTTLE_VAULT_SYNC_RATE` / `THROTTLE_VAULT_CAPTURE_RATE` / `THROTTLE_VAULT_CHAT_RATE` / `THROTTLE_VAULT_SPEECH_RATE` / `THROTTLE_VAULT_VOICE_RATE` / `THROTTLE_VAULT_CREDITS_RATE` — 鍵生成・接続テスト / 同期 / クイックメモ / チャット送信 / 読み上げ / 音声対話の開始 / 残クレジット参照のレート制限（PROD 既定 `10/m` / `6/m` / `10/m` / `20/m` / `20/m` / `10/m` / `30/m`、それ以外は無効）
 
 ## Frontend Coding Rules
 - frontend を変更する前に `vault-web-core/frontend-sveltekit/CODING_POLICY.md` を確認すること。
