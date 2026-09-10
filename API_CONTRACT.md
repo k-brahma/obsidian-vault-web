@@ -24,10 +24,13 @@ backend（Django Ninja）と frontend（SvelteKit）を別々に作るための�
   "note_count": 1776,
   "chunk_count": 9800,
   "embedding_enabled": true,
+  "speech_enabled": true,
   "github_repo_url": "https://github.com/your-name/your-vault",
   "configured": true
 }
 ```
+
+`speech_enabled` は読み上げ（ElevenLabs）が使えるか（`ELEVENLABS_API_KEY` の有無）。frontend はこれが `false` なら読み上げボタンを出さない。
 
 `configured` が `false`（設定なし）のときは他の値は `null` / 0 で返す（status だけは 409 にしない）。`last_synced_at` / `last_indexed_at` / `head_commit` は一度も同期していなければ `null`。
 
@@ -222,10 +225,13 @@ source: vault-web
   "messages": [
     {"id": 1, "role": "user", "content": "…", "created_at": "…", "sources": []},
     {"id": 2, "role": "assistant", "content": "…", "created_at": "…",
-     "sources": [{"path": "…", "title": "…", "heading": "## …", "github_url": "…"}]}
+     "sources": [{"path": "…", "title": "…", "heading": "## …", "github_url": "…"}],
+     "has_audio": true}
   ]
 }
 ```
+
+`has_audio` は読み上げ音声を保存済みか（assistant 発言のみ `true` になりうる）。
 
 ### `DELETE /api/vault/chat/threads/{id}/` → 204
 
@@ -252,6 +258,21 @@ data: {"done": true, "message_id": 34}
 - 回答本文には出典を `[[ノート名#見出し]]` の形で含めるよう system prompt で指示する。frontend は `[[…]]` を `/vault/note?path=` へのリンクに変換する（`resolve` API で解決）。
 - ユーザー発言は受信時に保存、assistant 発言は完了時に保存。
 - AI は**読み取り専用**。vault への書き込みツールは持たせない。
+
+### `POST /api/vault/chat/threads/{id}/messages/{message_id}/speech/`（読み上げ）
+
+assistant 発言の読み上げ音声を返す。body なし。
+
+→ 200 `Content-Type: audio/mpeg`（本文は MP3。`X-Speech-Cached: true|false` は保存済みを返したか）
+
+- 音声は発言ごとに **1 回だけ** ElevenLabs で合成し、サーバの非公開ストレージ（`STORAGES['vault_audio']`、既定 `MEDIA_ROOT/private/chat_audio/<user>/<thread>/<message>.mp3`）に保存する。2 回目以降は保存済みを返す（ElevenLabs は呼ばない）。
+- 読み上げ本文は Markdown を平文にしたもの（`[[ノート名#見出し]]` はノート名だけ、コードブロックは「（コードは省略します）」、見出し・箇条書き・強調の記号は除去）。`ELEVENLABS_MAX_CHARS`（既定 2000）を超えるぶんは文末で切る。
+- 音声ファイルは URL では配信しない（この API が認可の境界）。スレッド削除で発言と一緒に消える。
+- 404: 他人のスレッド、URL のスレッドに属さない発言、または assistant 以外の発言
+- 422: `{"detail": "nothing to read aloud"}`（記号だけで読む本文が無い）
+- 502: `{"detail": "speech synthesis failed"}`（ElevenLabs が音声を返さなかった。何も保存しない）
+- 503: `{"detail": "speech not configured"}`（`ELEVENLABS_API_KEY` 未設定。保存済みの音声があればそれを返す）
+- レート制限は `THROTTLE_VAULT_SPEECH_RATE`（PROD 既定 `20/m`）。
 
 ## 6. frontend の画面と API の対応
 
@@ -320,7 +341,7 @@ vault の接続情報は `.env` ではなく DB の `VaultConfig`（ユーザー
 - レスポンスは `GET` と同じ形に `"reset": true|false` を足したもの。
 - 400: 検証エラー（`detail` に理由）。保存済みの `repo_url` が現在の許可ホストから外れている場合も 400（`detail` は `repo_url is no longer allowed: …`）。
 - 409: そのユーザーの同期 / クイックメモが実行中（設定変更は clone を消しうるので排他する）。`DELETE /config/`・`POST /config/deploy-key/`・`POST /config/test/` も同様。
-- 429: レート制限（`{"detail": "too many requests"}`、`Retry-After` に待ち秒数）。`PUT /config/`・`DELETE /config/`・`POST /config/deploy-key/`・`POST /config/test/`・`POST /sync/`・`POST /capture/`・`POST /chat/threads/{id}/messages/` に掛かる（本番のみ既定で有効。カウンタは用途ごと・利用者ごとに独立）。
+- 429: レート制限（`{"detail": "too many requests"}`、`Retry-After` に待ち秒数）。`PUT /config/`・`DELETE /config/`・`POST /config/deploy-key/`・`POST /config/test/`・`POST /sync/`・`POST /capture/`・`POST /chat/threads/{id}/messages/`・`POST /chat/threads/{id}/messages/{message_id}/speech/` に掛かる（本番のみ既定で有効。カウンタは用途ごと・利用者ごとに独立）。
 - 502: 作業領域（clone・鍵）を消せず設定を変更できなかった（`{"detail": "failed to remove vault workspace"}`）。設定は変更前のまま残る。`DELETE /config/` も同様。
 
 ### `POST /api/vault/config/deploy-key/`

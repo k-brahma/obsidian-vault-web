@@ -18,6 +18,7 @@ from pgvector.django import VectorField
 
 from accounts.crypto import decrypt_secret, encrypt_secret
 
+from .storage import vault_audio_storage
 from .validators import (
     DEFAULT_GIT_AUTHOR_EMAIL,
     DEFAULT_GIT_AUTHOR_NAME,
@@ -268,6 +269,16 @@ class ChatThread(models.Model):
         return self.title or f'thread {self.pk}'
 
 
+def chat_audio_upload_path(instance, filename: str) -> str:
+    """読み上げ音声の保存パス。テナント → スレッド → 発言で分ける。
+
+    ファイル名は発言 id から決めるので、呼び出し側の ``filename`` は拡張子
+    以外使わない。
+    """
+    suffix = Path(filename).suffix or '.mp3'
+    return f'chat_audio/{instance.thread.user_id}/{instance.thread_id}/{instance.pk}{suffix}'
+
+
 class ChatMessage(models.Model):
     """スレッド内の 1 発言。assistant 側は根拠ノートを ``sources`` に持つ。"""
 
@@ -282,6 +293,11 @@ class ChatMessage(models.Model):
     role = models.CharField(max_length=16, choices=ROLE_CHOICES)
     content = models.TextField()
     sources = models.JSONField(default=list, blank=True)
+    # 読み上げ音声（ElevenLabs で 1 回だけ合成し、以後はこれを返す）。assistant
+    # 発言だけが持つ。行を消すと django-cleanup がファイルも消す。
+    audio = models.FileField(
+        upload_to=chat_audio_upload_path, storage=vault_audio_storage, blank=True
+    )
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
@@ -289,3 +305,8 @@ class ChatMessage(models.Model):
 
     def __str__(self):
         return f'{self.role}:{self.pk}'
+
+    @property
+    def has_audio(self) -> bool:
+        """読み上げ音声を保存済みか（API の ``has_audio``）。"""
+        return bool(self.audio)

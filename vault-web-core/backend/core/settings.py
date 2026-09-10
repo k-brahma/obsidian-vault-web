@@ -376,11 +376,33 @@ OPENAI_API_KEY = config('OPENAI_API_KEY', default='')
 OPENAI_EMBEDDING_MODEL = config('OPENAI_EMBEDDING_MODEL', default='text-embedding-3-small')
 OPENAI_EMBEDDING_DIMENSIONS = config('OPENAI_EMBEDDING_DIMENSIONS', default=1536, cast=int)
 
+# ElevenLabs（AI コンシェルジュの読み上げ専用）。API キーが空なら読み上げ機能は
+# 無効になり、`/api/vault/status/` の ``speech_enabled`` が False になる。
+ELEVENLABS_API_KEY = config('ELEVENLABS_API_KEY', default='')
+# 声（voice_id）。言語はモデル側が担うので、どの声でも日本語は読める（訛りは
+# 声ごとに違う）。既定は無料プランでも API から使える premade の "Sarah"。
+# 日本語ネイティブの声（ライブラリ音声。例: "Aya" MXKtCrra8fvlDUbfKUT1）は
+# 有料プランでないと API から使えない（402 paid_plan_required）。
+ELEVENLABS_VOICE_ID = config('ELEVENLABS_VOICE_ID', default='EXAVITQu4vr4xnSDxMaL')
+ELEVENLABS_MODEL_ID = config('ELEVENLABS_MODEL_ID', default='eleven_flash_v2_5')
+# 1 発言あたりの読み上げ文字数の上限（文字数課金の暴走防止。超えた分は文末で切る）
+ELEVENLABS_MAX_CHARS = config('ELEVENLABS_MAX_CHARS', default=2000, cast=int)
+
 # File Upload Settings
 MAX_UPLOAD_SIZE = config('MAX_UPLOAD_SIZE', default=10485760, cast=int)  # 10MB default
 
-# S3 / R2 は使わない（アップロードはアバター程度で、サーバーの volume に置く）。
-# クラウドストレージが必要になったら vault-web の USE_S3 ブロックを移植する。
+# アバター等の通常の media は S3 / R2 を使わず、サーバーの volume に置く。
+#
+# AI コンシェルジュの読み上げ音声（vault の内容から生成されるので非公開）は
+# ``vault_audio`` エイリアス経由で保存する。既定は MEDIA_ROOT/private/ 配下の
+# ローカル保存（DEBUG の media 配信からも除外する。core/urls.py 参照）。本番で
+# R2（S3 互換）へ置くときは、このエイリアスの BACKEND を django-storages の
+# ``storages.backends.s3.S3Storage`` に差し替える（TODO.md 参照）。
+STORAGES = {
+    'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
+    'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
+    'vault_audio': {'BACKEND': 'vault.storage.PrivateMediaStorage'},
+}
 
 # Logging configuration
 LOGGING = {
@@ -476,6 +498,10 @@ THROTTLE_VAULT_CAPTURE_RATE = config(
 # チャット送信は Anthropic の課金につながるため、暴走を止める意味で上限を置く。
 THROTTLE_VAULT_CHAT_RATE = config(
     'THROTTLE_VAULT_CHAT_RATE', default='20/m' if ENV == 'PROD' else ''
+)
+# 読み上げは ElevenLabs の文字数課金につながるため、チャットと同じ上限を置く。
+THROTTLE_VAULT_SPEECH_RATE = config(
+    'THROTTLE_VAULT_SPEECH_RATE', default='20/m' if ENV == 'PROD' else ''
 )
 
 # ---------------------------------------------------------------------------

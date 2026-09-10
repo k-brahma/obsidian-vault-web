@@ -12,9 +12,10 @@
 import json
 import logging
 
+from django.core.files.base import ContentFile
 from django.db import transaction
 from django.db.models import Count, Q
-from django.http import StreamingHttpResponse
+from django.http import FileResponse, HttpResponse, StreamingHttpResponse
 from django.shortcuts import get_object_or_404
 from ninja import Router, Status
 from ninja.errors import HttpError
@@ -68,6 +69,15 @@ from .services import (
     restore_staged,
     user_lock,
 )
+from .speech_service import (
+    AUDIO_CONTENT_TYPE,
+    AUDIO_SUFFIX,
+    SpeechNotConfiguredError,
+    SpeechSynthesisError,
+    speech_enabled,
+    speech_text,
+    synthesize_speech,
+)
 from .throttling import SettingsRateThrottle
 from .validators import (
     DEFAULT_GIT_AUTHOR_EMAIL,
@@ -111,6 +121,16 @@ vault_config_throttle = [SettingsRateThrottle('THROTTLE_VAULT_CONFIG_RATE', 'vau
 vault_sync_throttle = [SettingsRateThrottle('THROTTLE_VAULT_SYNC_RATE', 'vault_sync')]
 vault_capture_throttle = [SettingsRateThrottle('THROTTLE_VAULT_CAPTURE_RATE', 'vault_capture')]
 vault_chat_throttle = [SettingsRateThrottle('THROTTLE_VAULT_CHAT_RATE', 'vault_chat')]
+vault_speech_throttle = [SettingsRateThrottle('THROTTLE_VAULT_SPEECH_RATE', 'vault_speech')]
+
+#: 読み上げ機能（ElevenLabs）が未設定のときの定型メッセージ。
+SPEECH_NOT_CONFIGURED_DETAIL = 'speech not configured'
+
+#: ElevenLabs が音声を返さなかったときの定型メッセージ。
+SPEECH_FAILED_DETAIL = 'speech synthesis failed'
+
+#: 読み上げる本文が（記号だけなどで）空だったときの定型メッセージ。
+SPEECH_EMPTY_DETAIL = 'nothing to read aloud'
 
 
 def resolve_author_field(sent, existing, default, validator):
@@ -172,6 +192,7 @@ def get_status(request):
         'note_count': Note.objects.filter(user=request.auth).count(),
         'chunk_count': NoteChunk.objects.filter(note__user=request.auth).count(),
         'embedding_enabled': embedding_enabled(),
+        'speech_enabled': speech_enabled(),
         'github_repo_url': github_repo_url(service),
         'configured': True,
     }
@@ -484,6 +505,72 @@ def send_chat_message(request, thread_id: int, payload: ChatSendSchema):
     response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
     response['Cache-Control'] = 'no-cache'
     response['X-Accel-Buffering'] = 'no'  # nginx でのバッファリングを無効化
+    return response
+
+
+@router.post(
+    '/chat/threads/{int:thread_id}/messages/{int:message_id}/speech/',
+    throttle=vault_speech_throttle,
+)
+def speak_chat_message(request, thread_id: int, message_id: int):
+    """assistant 発言の読み上げ音声を返す（``audio/mpeg``）。
+
+    音声は発言ごとに 1 回だけ ElevenLabs で合成し、``ChatMessage.audio`` に
+    保存する。2 回目以降（および API キーを外した後）は保存済みの音声を返す。
+    保存先は非公開ストレージで、URL では配信しない（この API が認可の境界）。
+
+    - 404: 他人のスレッド、または assistant 以外の発言
+    - 409: vault 未設定
+    - 422: 記号だけなどで読み上げる本文が無い
+    - 502: ElevenLabs が音声を返さなかった
+    - 503: ``ELEVENLABS_API_KEY`` 未設定（保存済みの音声があれば返す）
+    """
+    require_service(request)
+    message = get_object_or_404(
+        ChatMessage,
+        id=message_id,
+        thread_id=thread_id,
+        thread__user=request.auth,
+        role=ChatMessage.ROLE_ASSISTANT,
+    )
+
+    if message.audio:
+        try:
+            return _audio_response(message.audio.open('rb'), cached=True)
+        except FileNotFoundError:
+            # DB には残っているがファイルが消えている（volume の入れ替えなど）。合成し直す
+            logger.warning('chat audio missing on storage (message=%s)', message.id)
+
+    if not speech_enabled():
+        raise HttpError(503, SPEECH_NOT_CONFIGURED_DETAIL)
+
+    text = speech_text(message.content)
+    if not text:
+        raise HttpError(422, SPEECH_EMPTY_DETAIL)
+
+    try:
+        audio = synthesize_speech(text)
+    except SpeechNotConfiguredError:
+        raise HttpError(503, SPEECH_NOT_CONFIGURED_DETAIL) from None
+    except SpeechSynthesisError:
+        raise HttpError(502, SPEECH_FAILED_DETAIL) from None
+
+    # upload_to が発言 id からパスを決めるので、ここでの名前は拡張子だけ使われる
+    message.audio.save(f'speech{AUDIO_SUFFIX}', ContentFile(audio), save=True)
+    return _audio_response(audio, cached=False)
+
+
+def _audio_response(audio, *, cached: bool):
+    """読み上げ音声の応答。``audio`` は bytes かファイルオブジェクト。
+
+    ``X-Speech-Cached`` は保存済みを返したか（frontend は使わない。動作確認用）。
+    """
+    if isinstance(audio, bytes):
+        response = HttpResponse(audio, content_type=AUDIO_CONTENT_TYPE)
+    else:
+        response = FileResponse(audio, content_type=AUDIO_CONTENT_TYPE)
+    response['Cache-Control'] = 'private, no-store'
+    response['X-Speech-Cached'] = 'true' if cached else 'false'
     return response
 
 

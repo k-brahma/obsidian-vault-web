@@ -271,8 +271,11 @@ vault-web/
 | 機能 | エンドポイント | 備考 |
 |---|---|---|
 | AI 相談（RAG） | `POST /api/vault/chat/threads/{id}/messages/` | SSE。最初に `sources`、続いて `delta`。読むだけ（副作用なし） |
+| 読み上げ（TTS） | `POST /api/vault/chat/threads/{id}/messages/{message_id}/speech/` | ElevenLabs。発言ごとに 1 回だけ合成し `ChatMessage.audio`（非公開ストレージ）に保存、以後はそれを返す。`ELEVENLABS_API_KEY` が空なら無効 |
 
 system prompt は `core/ai_prompts/templates/vault/concierge_system.txt`。根拠ノートを `[[ノート名#見出し]]` で示すよう指示する。
+
+読み上げ（`vault/speech_service.py`）は Markdown を平文にしてから ElevenLabs に渡す（wikilink はノート名だけ、コードブロックは読まない、記号は除去、`ELEVENLABS_MAX_CHARS` で文末切り）。声は `ELEVENLABS_VOICE_ID`（既定は無料プランでも使える premade の "Sarah"。日本語ネイティブのライブラリ音声 "Aya" などは有料プランが要る）で、言語はモデル（`ELEVENLABS_MODEL_ID`、既定 `eleven_flash_v2_5`）が担う。音声ファイルは `STORAGES['vault_audio']`（`vault/storage.py`、既定 `MEDIA_ROOT/private/`）に置き、URL では配信しない（DEBUG の media 配信からも除外、`core/urls.py`）。本番で R2 / S3 に置くときはこのエイリアスの BACKEND を差し替える。
 
 ### 画面構成
 
@@ -346,8 +349,11 @@ docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec 
 ENV=DEV
 ANTHROPIC_API_KEY=...         # 回答生成
 OPENAI_API_KEY=...            # embedding（空ならキーワード検索のみ）
+ELEVENLABS_API_KEY=...        # AI コンシェルジュの読み上げ（空なら読み上げボタンを出さない）
 FIELD_ENCRYPTION_KEY=...      # Fernet key（MFA secret と Deploy Key の暗号化）
 ```
+
+読み上げの任意設定: `ELEVENLABS_VOICE_ID`（既定 `EXAVITQu4vr4xnSDxMaL` = premade "Sarah"。日本語音声 "Aya" `MXKtCrra8fvlDUbfKUT1` は有料プランのみ）、`ELEVENLABS_MODEL_ID`（既定 `eleven_flash_v2_5`）、`ELEVENLABS_MAX_CHARS`（既定 2000）。
 
 vault の接続情報（リポジトリ URL・branch・commit author・Deploy Key）は `.env` に**書かない**。
 画面で設定して DB（`vault.VaultConfig`）に入る。サーバ側の vault 関連設定は次のものだけ:
@@ -355,7 +361,7 @@ vault の接続情報（リポジトリ URL・branch・commit author・Deploy Ke
 - `VAULT_DATA_DIR` — clone・鍵・ロックを置く親ディレクトリ（compose が `/vault-data` を渡す）
 - `VAULT_ALLOWED_GIT_HOSTS` — clone を許可する git ホスト（既定 `github.com,gitlab.com,bitbucket.org,codeberg.org`）。自前の git ホストを使うときだけ足す
 - `VAULT_ALLOW_LOCAL_REPOS` — ローカルパスの clone 元を許すか（既定 `False`）。テスト専用の逃げ道で、**本番では有効化しない**
-- `THROTTLE_VAULT_CONFIG_RATE` / `THROTTLE_VAULT_SYNC_RATE` / `THROTTLE_VAULT_CAPTURE_RATE` / `THROTTLE_VAULT_CHAT_RATE` — 鍵生成・接続テスト / 同期 / クイックメモ / チャット送信のレート制限（PROD 既定 `10/m` / `6/m` / `10/m` / `20/m`、それ以外は無効）
+- `THROTTLE_VAULT_CONFIG_RATE` / `THROTTLE_VAULT_SYNC_RATE` / `THROTTLE_VAULT_CAPTURE_RATE` / `THROTTLE_VAULT_CHAT_RATE` / `THROTTLE_VAULT_SPEECH_RATE` — 鍵生成・接続テスト / 同期 / クイックメモ / チャット送信 / 読み上げのレート制限（PROD 既定 `10/m` / `6/m` / `10/m` / `20/m` / `20/m`、それ以外は無効）
 
 ## Frontend Coding Rules
 - frontend を変更する前に `vault-web-core/frontend-sveltekit/CODING_POLICY.md` を確認すること。

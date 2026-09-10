@@ -3,17 +3,19 @@ URL configuration for vault-web project.
 """
 
 import math
+import re
 
 from django.conf import settings
 from django.conf.urls.static import static
-from django.http import JsonResponse
-from django.urls import path
+from django.http import HttpResponseNotFound, JsonResponse
+from django.urls import path, re_path
 from ninja import NinjaAPI
 from ninja.errors import Throttled
 
 from accounts.api.api import router as accounts_router
 from accounts.api.mfa_api import router as mfa_router
 from vault.api import router as vault_router
+from vault.storage import PRIVATE_MEDIA_DIRNAME
 
 #: レート制限に掛かったときの定型メッセージ。
 #:
@@ -59,6 +61,15 @@ def health_check(request):
     return JsonResponse({'status': 'ok'})
 
 
+def private_media_forbidden(request, *args, **kwargs):
+    """非公開 media（``MEDIA_ROOT/private/``）への直接アクセスを 404 にする。
+
+    存在の有無を漏らさないよう 403 ではなく 404 にそろえる（本番の nginx も
+    ``/media/`` を 404 にしている）。
+    """
+    return HttpResponseNotFound()
+
+
 # Register routers
 api.add_router('/auth/', accounts_router)
 api.add_router('/auth/mfa/', mfa_router)
@@ -69,6 +80,19 @@ urlpatterns = [
     path('api/', api.urls),
 ]
 
+def debug_media_urlpatterns():
+    """開発用（DEBUG）の media / static 配信パターン。
+
+    MEDIA_ROOT/private/（読み上げ音声など、認可付き API でしか返さないファイル）は
+    配信から除外する。除外パターンを ``static()`` より前に置いて先に一致させる。
+    """
+    media_prefix = re.escape(settings.MEDIA_URL.lstrip('/'))
+    return [
+        re_path(rf'^{media_prefix}{PRIVATE_MEDIA_DIRNAME}/', private_media_forbidden),
+        *static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT),
+        *static(settings.STATIC_URL, document_root=settings.STATIC_ROOT),
+    ]
+
+
 if settings.DEBUG:
-    urlpatterns += static(settings.MEDIA_URL, document_root=settings.MEDIA_ROOT)
-    urlpatterns += static(settings.STATIC_URL, document_root=settings.STATIC_ROOT)
+    urlpatterns += debug_media_urlpatterns()

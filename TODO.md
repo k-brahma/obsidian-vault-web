@@ -18,6 +18,7 @@
 
 ## 運用
 
+- [ ] **読み上げ音声の保存先を本番では R2 に切り替える**: Cloudflare R2 のバケット（`obsidian-konesite-com-media`）は作成済み。`django-storages[s3]` を requirements に足し、`STORAGES['vault_audio']` の BACKEND を `storages.backends.s3.S3Storage`（`endpoint_url` = R2 の S3 API、`default_acl` なし、`querystring_auth` は使わない = URL 配信しない）にする。`.env` に R2 のアクセスキー・シークレット・バケット名・endpoint を追加し、`vault/tests/test_api.py::TestVaultApiSpeakChatMessage` がローカル storage 前提の箇所（`media_root` 直読み）をストレージ API 経由に直す
 - [ ] public 化のタイミング判断。出す前に `git log` と `git grep` で人名・ドメインが混ざっていないことを再確認し、README にスクリーンショットを足す
 - [ ] `vault_trash_sweep` の cron が動いているか、初回実行後に `/home/webapp/logs/vault-trash-sweep.log` を確認する
 - [ ] 動作確認が済んだら本番ホストの `vault-web-core/secrets/vault_deploy_key` を削除する（DB に取り込み済み）

@@ -32,6 +32,7 @@ class StatusSchema(Schema):
     note_count: int = 0
     chunk_count: int = 0
     embedding_enabled: bool = False
+    speech_enabled: bool = False
     github_repo_url: str | None = None
     configured: bool
 
@@ -145,6 +146,7 @@ class MessageSchema(Schema):
     content: str
     created_at: datetime
     sources: list[SourceSchema] = []
+    has_audio: bool = False
 
 
 class ThreadDetailSchema(Schema):

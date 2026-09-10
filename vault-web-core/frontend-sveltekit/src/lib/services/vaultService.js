@@ -76,6 +76,27 @@ export const vaultService = {
     await api.delete(`${base}/chat/threads/${id}/`)
   },
 
+  /**
+   * assistant 発言の読み上げ音声（audio/mpeg）を Blob で返す。
+   * 初回は backend が ElevenLabs で合成して保存し、2 回目以降は保存済みを返す。
+   */
+  async fetchSpeech(threadId, messageId) {
+    const response = await apiFetch(
+      `${base}/chat/threads/${threadId}/messages/${messageId}/speech/`,
+      { method: 'POST' }
+    )
+    if (!response.ok) {
+      let detail = `HTTP ${response.status}`
+      try {
+        detail = (await response.json()).detail || detail
+      } catch {
+        // JSON でないエラー応答はステータスを使う
+      }
+      throw Object.assign(new Error(detail), { status: response.status, detail })
+    }
+    return await response.blob()
+  },
+
   async streamMessage(
     threadId,
     message,
@@ -156,6 +177,9 @@ const KNOWN_DETAILS = {
   'vault not configured': 'vault が未設定です。Vault 設定から接続情報を登録してください。',
   'title too long': 'タイトルが長すぎます（100 文字まで）。',
   'too many requests': '操作が多すぎます。しばらく待ってからやり直してください。',
+  'speech not configured': '読み上げが未設定です（ELEVENLABS_API_KEY）。',
+  'speech synthesis failed': '音声の生成に失敗しました。しばらくしてからやり直してください。',
+  'nothing to read aloud': 'この回答には読み上げる本文がありません。',
 }
 
 export function getVaultError(error, fallback = '処理に失敗しました。') {

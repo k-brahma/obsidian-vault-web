@@ -51,6 +51,7 @@ class TestVaultApiAuthentication:
             ('get', '/api/vault/search/?q=x'),
             ('post', '/api/vault/capture/'),
             ('get', '/api/vault/chat/threads/'),
+            ('post', '/api/vault/chat/threads/1/messages/1/speech/'),
         ],
     )
     def test_requires_bearer_token(self, client, db, method, path):
@@ -71,7 +72,18 @@ class TestVaultApiGetStatus:
         assert data['note_count'] == Note.objects.count()
         assert data['configured'] is True
         assert data['embedding_enabled'] is False
+        assert data['speech_enabled'] is False
         assert data['github_repo_url'] == 'https://github.com/example/vault'
+
+    def test_reports_speech_enabled_when_elevenlabs_key_is_set(
+        self, client, auth_headers, vault_config, settings
+    ):
+        """ELEVENLABS_API_KEY があれば speech_enabled が true になることを確認する。"""
+        settings.ELEVENLABS_API_KEY = 'xi-test'
+
+        data = client.get('/api/vault/status/', **auth_headers).json()
+
+        assert data['speech_enabled'] is True
 
     def test_reports_null_before_first_sync(self, client, auth_headers, vault_config):
         """一度も同期していなければ head_commit などが null であることを確認する。"""
@@ -602,6 +614,201 @@ class TestVaultApiSendChatMessage:
         )
 
         assert response.status_code == 404
+
+
+class TestVaultApiSpeakChatMessage:
+    @pytest.fixture
+    def assistant_message(self, user):
+        """読み上げ対象になる assistant 発言を 1 件用意する。"""
+        thread = ChatThread.objects.create(user=user, title='t')
+        return ChatMessage.objects.create(
+            thread=thread, role=ChatMessage.ROLE_ASSISTANT, content='## 要点\n\n**こんにちは**。'
+        )
+
+    @pytest.fixture
+    def fake_synthesize(self, settings, monkeypatch):
+        """ElevenLabs 呼び出しを固定バイト列に差し替え、渡されたテキストを記録する。"""
+        settings.ELEVENLABS_API_KEY = 'xi-test'
+        calls: list[str] = []
+
+        def _synthesize(text):
+            calls.append(text)
+            return b'ID3fake-audio'
+
+        monkeypatch.setattr(vault_api, 'synthesize_speech', _synthesize)
+        return calls
+
+    def _speak(self, client, auth_headers, message):
+        return client.post(
+            f'/api/vault/chat/threads/{message.thread_id}/messages/{message.id}/speech/',
+            **auth_headers,
+        )
+
+    def test_synthesizes_and_returns_audio(
+        self, client, auth_headers, vault_config, assistant_message, fake_synthesize
+    ):
+        """Markdown を平文にして合成し、audio/mpeg で返すことを確認する。"""
+        response = self._speak(client, auth_headers, assistant_message)
+
+        assert response.status_code == 200
+        assert response['Content-Type'] == 'audio/mpeg'
+        assert response['X-Speech-Cached'] == 'false'
+        assert response.content == b'ID3fake-audio'
+        assert fake_synthesize == ['要点\n\nこんにちは。']
+
+    def test_saves_audio_under_the_tenant_directory(
+        self, client, auth_headers, vault_config, assistant_message, fake_synthesize, media_root
+    ):
+        """音声を private/chat_audio/<user>/<thread>/<id>.mp3 に保存することを確認する。"""
+        self._speak(client, auth_headers, assistant_message)
+
+        assistant_message.refresh_from_db()
+        thread = assistant_message.thread
+        expected = f'chat_audio/{thread.user_id}/{thread.id}/{assistant_message.id}.mp3'
+        assert assistant_message.audio.name == expected
+        assert (media_root / 'private' / expected).read_bytes() == b'ID3fake-audio'
+        assert assistant_message.has_audio is True
+
+    def test_returns_saved_audio_without_calling_elevenlabs_again(
+        self, client, auth_headers, vault_config, assistant_message, fake_synthesize
+    ):
+        """2 回目は保存済みの音声を返し、ElevenLabs を呼ばないことを確認する。"""
+        self._speak(client, auth_headers, assistant_message)
+
+        response = self._speak(client, auth_headers, assistant_message)
+
+        assert response.status_code == 200
+        assert response['X-Speech-Cached'] == 'true'
+        assert b''.join(response.streaming_content) == b'ID3fake-audio'
+        assert len(fake_synthesize) == 1
+
+    def test_serves_saved_audio_even_when_speech_is_disabled(
+        self, client, auth_headers, vault_config, assistant_message, fake_synthesize, settings
+    ):
+        """API キーを外しても保存済みの音声は返すことを確認する。"""
+        self._speak(client, auth_headers, assistant_message)
+        settings.ELEVENLABS_API_KEY = ''
+
+        response = self._speak(client, auth_headers, assistant_message)
+
+        assert response.status_code == 200
+        assert response['X-Speech-Cached'] == 'true'
+
+    def test_resynthesizes_when_the_file_is_missing(
+        self, client, auth_headers, vault_config, assistant_message, fake_synthesize, media_root
+    ):
+        """DB に名前が残っていてファイルが無ければ合成し直すことを確認する。"""
+        self._speak(client, auth_headers, assistant_message)
+        assistant_message.refresh_from_db()
+        (media_root / 'private' / assistant_message.audio.name).unlink()
+
+        response = self._speak(client, auth_headers, assistant_message)
+
+        assert response.status_code == 200
+        assert response['X-Speech-Cached'] == 'false'
+        assert len(fake_synthesize) == 2
+
+    def test_deleting_the_thread_removes_the_audio_file(
+        self,
+        client,
+        auth_headers,
+        vault_config,
+        assistant_message,
+        fake_synthesize,
+        media_root,
+        django_capture_on_commit_callbacks,
+    ):
+        """スレッド削除でファイルも消えることを確認する（django-cleanup、commit 後）。"""
+        self._speak(client, auth_headers, assistant_message)
+        assistant_message.refresh_from_db()
+        path = media_root / 'private' / assistant_message.audio.name
+        assert path.exists()
+
+        with django_capture_on_commit_callbacks(execute=True):
+            client.delete(
+                f'/api/vault/chat/threads/{assistant_message.thread_id}/', **auth_headers
+            )
+
+        assert not path.exists()
+
+    def test_thread_detail_reports_has_audio(
+        self, client, auth_headers, vault_config, assistant_message, fake_synthesize
+    ):
+        """スレッド詳細の has_audio が保存の前後で切り替わることを確認する。"""
+        url = f'/api/vault/chat/threads/{assistant_message.thread_id}/'
+        assert client.get(url, **auth_headers).json()['messages'][0]['has_audio'] is False
+
+        self._speak(client, auth_headers, assistant_message)
+
+        assert client.get(url, **auth_headers).json()['messages'][0]['has_audio'] is True
+
+    def test_returns_503_when_not_configured(
+        self, client, auth_headers, vault_config, assistant_message, settings
+    ):
+        """API キーが無ければ 503 speech not configured を返すことを確認する。"""
+        settings.ELEVENLABS_API_KEY = ''
+
+        response = self._speak(client, auth_headers, assistant_message)
+
+        assert response.status_code == 503
+        assert response.json() == {'detail': 'speech not configured'}
+
+    def test_returns_422_when_nothing_to_read(
+        self, client, auth_headers, vault_config, assistant_message, fake_synthesize
+    ):
+        """記号だけの発言は 422 にして ElevenLabs を呼ばないことを確認する。"""
+        assistant_message.content = '---\n\n***\n'
+        assistant_message.save(update_fields=['content'])
+
+        response = self._speak(client, auth_headers, assistant_message)
+
+        assert response.status_code == 422
+        assert fake_synthesize == []
+
+    def test_returns_502_when_synthesis_fails(
+        self, client, auth_headers, vault_config, assistant_message, settings, monkeypatch
+    ):
+        """ElevenLabs が失敗したら 502 で、何も保存しないことを確認する。"""
+        settings.ELEVENLABS_API_KEY = 'xi-test'
+
+        def _boom(text):
+            raise vault_api.SpeechSynthesisError('down')
+
+        monkeypatch.setattr(vault_api, 'synthesize_speech', _boom)
+
+        response = self._speak(client, auth_headers, assistant_message)
+
+        assert response.status_code == 502
+        assert response.json() == {'detail': 'speech synthesis failed'}
+        assistant_message.refresh_from_db()
+        assert assistant_message.has_audio is False
+
+    def test_returns_404_for_user_messages(
+        self, client, auth_headers, vault_config, assistant_message, fake_synthesize
+    ):
+        """ユーザー発言は読み上げ対象外（404）であることを確認する。"""
+        question = ChatMessage.objects.create(
+            thread=assistant_message.thread, role=ChatMessage.ROLE_USER, content='質問'
+        )
+
+        response = self._speak(client, auth_headers, question)
+
+        assert response.status_code == 404
+        assert fake_synthesize == []
+
+    def test_returns_404_when_message_belongs_to_another_thread(
+        self, client, auth_headers, user, vault_config, assistant_message, fake_synthesize
+    ):
+        """URL のスレッドと発言の組み合わせが違えば 404 にすることを確認する。"""
+        other_thread = ChatThread.objects.create(user=user, title='別')
+
+        response = client.post(
+            f'/api/vault/chat/threads/{other_thread.id}/messages/{assistant_message.id}/speech/',
+            **auth_headers,
+        )
+
+        assert response.status_code == 404
+
 
 
 class TestVaultApiFindBacklinks:

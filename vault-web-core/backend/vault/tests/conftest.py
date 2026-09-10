@@ -112,7 +112,8 @@ def vault_env(settings, tmp_path):
     """clone・鍵・ロックの置き場所をテスト専用ディレクトリに向ける。
 
     ``VAULT_DATA_DIR`` 配下にユーザー ID ごとの作業領域と ``.locks/`` が掘られる。
-    embedding は既定で無効（OpenAI を呼ばない）。
+    embedding と読み上げは既定で無効（OpenAI / ElevenLabs を呼ばない。開発者の
+    ``.env`` にキーがあってもテスト結果が変わらないようにする）。
 
     ``VAULT_ALLOW_LOCAL_REPOS`` を有効にするのは ``tmp_path`` の bare リポジトリを
     ``repo_url`` に使うため。本番の既定は ``False`` で、使用時の再検証
@@ -121,6 +122,7 @@ def vault_env(settings, tmp_path):
     settings.VAULT_DATA_DIR = str(tmp_path / 'vault-data')
     settings.VAULT_ALLOW_LOCAL_REPOS = True
     settings.OPENAI_API_KEY = ''
+    settings.ELEVENLABS_API_KEY = ''
     return settings
 
 

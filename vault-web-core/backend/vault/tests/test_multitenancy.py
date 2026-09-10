@@ -30,7 +30,7 @@ from vault import services as vault_services
 from vault import signals as vault_signals
 from vault.indexer import full_reindex, sync_and_index
 from vault.migration_helpers import AmbiguousVaultOwnerError, assign_legacy_rows
-from vault.models import ChatThread, Note, NoteChunk, SyncState, VaultConfig
+from vault.models import ChatMessage, ChatThread, Note, NoteChunk, SyncState, VaultConfig
 from vault.services import (
     TRASH_NAME_SEPARATOR,
     VaultBusyError,
@@ -185,6 +185,26 @@ class TestVaultIsolationBetweenUsers:
             content_type='application/json',
             **other_auth_headers,
         ).status_code == 404
+
+    def test_chat_audio_of_another_user_is_not_reachable(
+        self, client, other_auth_headers, user, other_indexed_vault, settings, monkeypatch
+    ):
+        """B のトークンで A の発言を読み上げ（合成・取得）できないことを確認する。"""
+        settings.ELEVENLABS_API_KEY = 'xi-test'
+        monkeypatch.setattr(
+            vault_api, 'synthesize_speech', lambda text: pytest.fail('must not synthesize')
+        )
+        thread = ChatThread.objects.create(user=user, title='A のスレッド')
+        message = ChatMessage.objects.create(
+            thread=thread, role=ChatMessage.ROLE_ASSISTANT, content='A だけの答え'
+        )
+
+        response = client.post(
+            f'/api/vault/chat/threads/{thread.id}/messages/{message.id}/speech/',
+            **other_auth_headers,
+        )
+
+        assert response.status_code == 404
 
     def test_config_returns_only_the_callers_settings(
         self, client, other_auth_headers, vault_config, other_service

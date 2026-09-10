@@ -2,7 +2,7 @@
   import { goto } from '$app/navigation'
   import { page } from '$app/state'
   import { tick } from 'svelte'
-  import { onMount } from 'svelte'
+  import { onDestroy, onMount } from 'svelte'
   import ConfirmDialog from '$lib/components/common/ConfirmDialog.svelte'
   import ErrorMessage from '$lib/components/common/ErrorMessage.svelte'
   import MarkdownContent from '$lib/components/common/MarkdownContent.svelte'
@@ -20,13 +20,97 @@
   let transcript = $state(/** @type {HTMLElement | null} */ (null))
   const threadId = $derived(page.params.id)
 
+  // 読み上げ（ElevenLabs）。backend の status.speech_enabled が false ならボタンを出さない
+  const AUTO_SPEAK_KEY = 'vaultweb.chat.autoSpeak'
+  let speechEnabled = $state(false)
+  let autoSpeak = $state(false)
+  let speakingId = $state(/** @type {number | null} */ (null))
+  let loadingSpeechId = $state(/** @type {number | null} */ (null))
+  /** @type {Map<number, string>} 取得済み音声の object URL（発言 id → URL） */
+  const audioUrls = new Map()
+  /** @type {HTMLAudioElement | null} */
+  let player = null
+
   onMount(async () => {
     try {
-      thread = await vaultService.getThread(threadId)
-    } catch (reason) {
-      handleError(reason, '相談を読み込めませんでした。')
+      autoSpeak = localStorage.getItem(AUTO_SPEAK_KEY) === '1'
+    } catch {
+      // private mode などで localStorage が使えない場合は既定のまま
     }
+    const [threadResult, statusResult] = await Promise.allSettled([
+      vaultService.getThread(threadId),
+      vaultService.getStatus(),
+    ])
+    if (statusResult.status === 'fulfilled') {
+      speechEnabled = Boolean(statusResult.value?.speech_enabled)
+    }
+    if (threadResult.status === 'fulfilled') thread = threadResult.value
+    else handleError(threadResult.reason, '相談を読み込めませんでした。')
   })
+  onDestroy(() => {
+    stopSpeaking()
+    for (const url of audioUrls.values()) URL.revokeObjectURL(url)
+    audioUrls.clear()
+  })
+  /** 読み上げ対象の発言 id（保存済みの assistant 発言だけが持つ）。 */
+  function speechId(item) {
+    if (item.role !== 'assistant' || item.streaming) return null
+    if (typeof item.serverId === 'number') return item.serverId
+    return typeof item.id === 'number' ? item.id : null
+  }
+  function setAutoSpeak(value) {
+    autoSpeak = value
+    try {
+      localStorage.setItem(AUTO_SPEAK_KEY, value ? '1' : '0')
+    } catch {
+      // 保存できなくても今のセッションでは有効
+    }
+  }
+  function stopSpeaking() {
+    if (player) {
+      player.pause()
+      player.onended = null
+      player.src = ''
+    }
+    speakingId = null
+  }
+  async function speak(messageId) {
+    if (speakingId === messageId) {
+      stopSpeaking()
+      return
+    }
+    stopSpeaking()
+    if (loadingSpeechId !== null) return
+    loadingSpeechId = messageId
+    error = ''
+    try {
+      let url = audioUrls.get(messageId)
+      if (!url) {
+        const blob = await vaultService.fetchSpeech(threadId, messageId)
+        url = URL.createObjectURL(blob)
+        audioUrls.set(messageId, url)
+        markAudioSaved(messageId)
+      }
+      if (!player) player = new Audio()
+      player.src = url
+      player.onended = () => {
+        if (speakingId === messageId) speakingId = null
+      }
+      await player.play()
+      speakingId = messageId
+    } catch (reason) {
+      if (isVaultNotConfigured(reason)) notConfigured = true
+      else error = getVaultError(reason, '読み上げに失敗しました。')
+    } finally {
+      loadingSpeechId = null
+    }
+  }
+  function markAudioSaved(messageId) {
+    if (!thread) return
+    thread.messages = thread.messages.map((item) =>
+      speechId(item) === messageId ? { ...item, has_audio: true } : item
+    )
+  }
   async function scrollToBottom() {
     await tick()
     transcript?.scrollTo({ top: transcript.scrollHeight, behavior: 'smooth' })
@@ -67,7 +151,13 @@
           updateAssistant({ content: assistantContent })
           void scrollToBottom()
         },
-        onDone: () => {},
+        onDone: (event) => {
+          // 保存済みの id を持たせて読み上げ対象にする（local id は key として残す）
+          updateAssistant({ serverId: event.message_id, has_audio: false })
+          if (autoSpeak && speechEnabled && typeof event.message_id === 'number') {
+            void speak(event.message_id)
+          }
+        },
         onError: (detail) => {
           error = detail
         },
@@ -113,7 +203,16 @@
       <h1>{thread?.title || '新しい相談'}</h1>
       <p>VaultWeb AI concierge</p>
     </div>
-    <button class="delete" type="button" onclick={() => (confirmOpen = true)}>削除</button>
+    <div class="actions">
+      {#if speechEnabled}<label class="auto-speak"
+          ><input
+            type="checkbox"
+            checked={autoSpeak}
+            onchange={(event) => setAutoSpeak(event.currentTarget.checked)}
+          />自動で読み上げ</label
+        >{/if}
+      <button class="delete" type="button" onclick={() => (confirmOpen = true)}>削除</button>
+    </div>
   </header>
   {#if notConfigured}<VaultNotConfigured />{/if}
   <ErrorMessage bind:error />
@@ -136,6 +235,18 @@
               />{#if item.streaming && !item.content}<span class="typing">考えています…</span
                 >{/if}{:else}<p>{item.content}</p>{/if}
           </div>
+          {#if speechEnabled && speechId(item) !== null}{@const id = speechId(item)}
+            <div class="speech">
+              <button
+                type="button"
+                class:active={speakingId === id}
+                disabled={loadingSpeechId !== null && loadingSpeechId !== id}
+                aria-pressed={speakingId === id}
+                onclick={() => speak(id)}
+                >{#if loadingSpeechId === id}音声を生成中…{:else if speakingId === id}■ 停止{:else}🔊
+                  {item.has_audio ? '再生' : '読み上げ'}{/if}</button
+              >
+            </div>{/if}
           {#if item.role === 'assistant' && item.sources?.length}<div class="sources">
               <strong>根拠</strong>{#each item.sources as source}<a
                   href={`/vault/note?path=${encodeURIComponent(source.path)}`}
@@ -202,6 +313,20 @@
     color: #9ca3af;
     font-size: 0.72rem;
   }
+  .actions {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+  }
+  .auto-speak {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.35rem;
+    color: #4b5563;
+    font-size: 0.8rem;
+    white-space: nowrap;
+    cursor: pointer;
+  }
   .delete {
     border: 1px solid #fecaca;
     border-radius: 0.5rem;
@@ -209,6 +334,28 @@
     color: #b91c1c;
     background: white;
     cursor: pointer;
+  }
+  .speech {
+    padding: 0.4rem 0.25rem 0;
+  }
+  .speech button {
+    border: 1px solid #c7d2fe;
+    border-radius: 0.4rem;
+    padding: 0.25rem 0.6rem;
+    background: #eef2ff;
+    color: #4338ca;
+    font: inherit;
+    font-size: 0.73rem;
+    cursor: pointer;
+  }
+  .speech button.active {
+    background: #4f46e5;
+    border-color: #4f46e5;
+    color: white;
+  }
+  .speech button:disabled {
+    opacity: 0.5;
+    cursor: default;
   }
   .transcript {
     /* ErrorMessage は空のとき要素を出さないため、行を明示して form が 1fr 行に落ちないようにする */
@@ -340,6 +487,9 @@
     }
     header p {
       display: none;
+    }
+    .auto-speak {
+      font-size: 0.72rem;
     }
     .transcript {
       padding: 0.65rem;
