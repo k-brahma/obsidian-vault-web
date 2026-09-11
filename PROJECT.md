@@ -359,7 +359,11 @@ ELEVENLABS_API_KEY=...        # AI コンシェルジュの読み上げ（空な
 FIELD_ENCRYPTION_KEY=...      # Fernet key（MFA secret と Deploy Key の暗号化）
 ```
 
-読み上げの任意設定: `ELEVENLABS_VOICE_ID`（既定 `EXAVITQu4vr4xnSDxMaL` = premade "Sarah"。日本語音声 "Aya" `MXKtCrra8fvlDUbfKUT1` は有料プランのみ）、`ELEVENLABS_MODEL_ID`（既定 `eleven_flash_v2_5`）、`ELEVENLABS_MAX_CHARS`（既定 2000）。
+読み上げの任意設定: `ELEVENLABS_VOICE_ID`（既定 `cgSgspJ2msm6clMCkdW9` = premade "Jessica"。**無料プランでも使え、ElevenLabs 側で日本語が検証済み**。ほかに George / Alice も日本語対応）、`ELEVENLABS_MODEL_ID`（既定 `eleven_v3`）、`ELEVENLABS_AGENT_TTS_MODEL`（既定 `eleven_v3_conversational`）、`ELEVENLABS_MAX_CHARS`（既定 2000）。
+
+**モデルは読み上げと音声対話で別の値が要る。** Agent が受け付けるのは turbo / flash / multilingual / `eleven_v3_conversational` で、素の `eleven_v3` は入らない。逆に読み上げ（1 回で合成する用途）では `eleven_v3` が使える。
+
+**日本語では読み違いがモデルで決まる**（2026-09-11 実測）。同じ声・同じ原稿で書き起こしと突き合わせた一致率は、`eleven_v3` 系が 100%、`eleven_turbo_v2_5` が 99.0%、`eleven_flash_v2_5` が 98.5%、`eleven_multilingual_v2` が 95.2%（「応答」を "えいたい"、「通話」を "どうが" と読む）。検証の詳細は `D:\projects\experimentals\elevenlabs`（public: k-brahma/elevenlabs-experimental）。
 
 ### 音声対話（`/voice`）の設定
 
@@ -380,7 +384,7 @@ docker compose -f docker-compose.dev.yml -f docker-compose.local-ports.yml exec 
   python manage.py setup_voice_agent --tool-url https://<公開 URL>/api/vault/voice/tools/search/
 ```
 
-`--tool-url` は **ElevenLabs がインターネットから到達できる URL** でなければならない。ローカルでは別ターミナルで `cloudflared tunnel --url http://localhost:19800 --http-host-header localhost` を起動して一時 URL（`https://xxxx.trycloudflare.com`）を作り、その URL に `/api/vault/voice/tools/search/` を付けて渡す。`--http-host-header localhost` は必須（無いと backend の `ALLOWED_HOSTS` で 400 になる）。トンネルの URL は起動のたびに変わるので、起動し直したら `setup_voice_agent` も再実行してツールの URL を更新する。新規作成時は `ELEVENLABS_AGENT_ID=agent_…` が表示されるので `.env` に書いて backend を作り直す（キーや secret の値は表示されない）。
+**声やモデルだけを変えたいときは `--tool-url` を省略できる**（登録済みの URL をそのまま使う。トンネルが切れていても Agent の設定だけ更新できる）。新規に作るときは必須で、`--tool-url` は **ElevenLabs がインターネットから到達できる URL** でなければならない。ローカルでは別ターミナルで `cloudflared tunnel --url http://localhost:19800 --http-host-header localhost` を起動して一時 URL（`https://xxxx.trycloudflare.com`）を作り、その URL に `/api/vault/voice/tools/search/` を付けて渡す。`--http-host-header localhost` は必須（無いと backend の `ALLOWED_HOSTS` で 400 になる）。トンネルの URL は起動のたびに変わるので、起動し直したら `setup_voice_agent` も再実行してツールの URL を更新する。新規作成時は `ELEVENLABS_AGENT_ID=agent_…` が表示されるので `.env` に書いて backend を作り直す（キーや secret の値は表示されない）。
 
 vault の接続情報（リポジトリ URL・branch・commit author・Deploy Key）は `.env` に**書かない**。
 画面で設定して DB（`vault.VaultConfig`）に入る。サーバ側の vault 関連設定は次のものだけ:

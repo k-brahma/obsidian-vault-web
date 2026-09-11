@@ -46,9 +46,10 @@ class Command(BaseCommand):
     def add_arguments(self, parser):
         parser.add_argument(
             '--tool-url',
-            required=True,
+            default=None,
             help='ElevenLabs から到達できる Webhook の URL'
-            '（<公開 URL>/api/vault/voice/tools/search/）',
+            '（<公開 URL>/api/vault/voice/tools/search/）。'
+            '**省略すると登録済みの URL をそのまま使う**（声やモデルだけ変えたいとき）',
         )
         parser.add_argument(
             '--llm',
@@ -110,12 +111,24 @@ class Command(BaseCommand):
     # ------------------------------------------------------------------
     # 検索ツール
     # ------------------------------------------------------------------
-    def _sync_tool(self, tool_url: str, secret_id: str) -> tuple[str, str]:
-        """Webhook ツール ``search_vault`` を作成 / 更新し、``tool_id`` を返す。"""
-        config = build_tool_config(tool_url, secret_id)
+    def _sync_tool(self, tool_url: str | None, secret_id: str) -> tuple[str, str]:
+        """Webhook ツール ``search_vault`` を作成 / 更新し、``tool_id`` を返す。
+
+        ``tool_url`` が ``None`` のときは**既存のツールをそのまま使う**（声やモデルだけを
+        変えたいときに、生きている Webhook の URL を壊さないため）。ツールがまだ無い
+        状態で URL を省くと、作りようがないので止める。
+        """
         existing = elevenlabs_admin.find_by_name(
             elevenlabs_admin.list_tools(), TOOL_NAME, elevenlabs_admin.tool_name
         )
+        if tool_url is None:
+            if existing is None:
+                raise CommandError(
+                    f'ツール {TOOL_NAME} がまだ無いので --tool-url を省略できません'
+                )
+            return existing['id'], 'kept'
+
+        config = build_tool_config(tool_url, secret_id)
         if existing is None:
             return elevenlabs_admin.create_tool(config), 'created'
         return elevenlabs_admin.update_tool(existing['id'], config), 'updated'
@@ -219,7 +232,17 @@ def build_agent_body(tool_id: str, llm: str, voice_id: str) -> dict:
                     'tool_ids': [tool_id],
                 },
             },
-            'tts': {'voice_id': voice_id, 'model_id': settings.ELEVENLABS_MODEL_ID},
+            'tts': {
+                'voice_id': voice_id,
+                # 読み上げ（ELEVENLABS_MODEL_ID）とは別の値。Agent は素の eleven_v3 を
+                # 受け付けない（会話用は *_conversational）
+                'model_id': settings.ELEVENLABS_AGENT_TTS_MODEL,
+                # 数字の読み上げ変換。既定の system_prompt は LLM に「数字を語で書け」と
+                # 指示するので日本語では漢数字（五月十二日）になり、TTS の読みが崩れる
+                # （2026-09-11 に実測）。elevenlabs にすると LLM は算用数字のまま書き、
+                # ElevenLabs 側が TTS 直前に整形する（わずかに遅延が増える）。
+                'text_normalisation_type': 'elevenlabs',
+            },
             'turn': {
                 'turn_timeout': settings.VOICE_TURN_TIMEOUT_SECONDS,
                 'silence_end_call_timeout': settings.VOICE_SILENCE_END_CALL_SECONDS,

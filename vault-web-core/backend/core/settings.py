@@ -383,8 +383,18 @@ ELEVENLABS_API_KEY = config('ELEVENLABS_API_KEY', default='')
 # 声ごとに違う）。既定は無料プランでも API から使える premade の "Sarah"。
 # 日本語ネイティブの声（ライブラリ音声。例: "Aya" MXKtCrra8fvlDUbfKUT1）は
 # 有料プランでないと API から使えない（402 paid_plan_required）。
-ELEVENLABS_VOICE_ID = config('ELEVENLABS_VOICE_ID', default='EXAVITQu4vr4xnSDxMaL')
-ELEVENLABS_MODEL_ID = config('ELEVENLABS_MODEL_ID', default='eleven_flash_v2_5')
+# 既定は premade の "Jessica"。無料プランでも使え、ElevenLabs 側で**日本語が検証済み**
+# （`GET /v1/voices` の verified_languages）。以前の既定 "Sarah" は日本語未検証だった。
+ELEVENLABS_VOICE_ID = config('ELEVENLABS_VOICE_ID', default='cgSgspJ2msm6clMCkdW9')
+# 読み上げ（1 回で合成する用途）のモデル。日本語の読み違いはモデルで決まり、
+# eleven_v3 は原稿との一致率 100%、eleven_multilingual_v2 は 95.2% だった
+# （2026-09-11 実測。「応答」を "えいたい"、「通話」を "どうが" と読む）。
+ELEVENLABS_MODEL_ID = config('ELEVENLABS_MODEL_ID', default='eleven_v3')
+# 音声対話（Agent）の TTS モデル。読み上げとは**別の値**が要る。Agent が受け付ける
+# のは turbo / flash / multilingual / v3_conversational で、素の eleven_v3 は入らない。
+ELEVENLABS_AGENT_TTS_MODEL = config(
+    'ELEVENLABS_AGENT_TTS_MODEL', default='eleven_v3_conversational'
+)
 # 1 発言あたりの読み上げ文字数の上限（文字数課金の暴走防止。超えた分は文末で切る）
 ELEVENLABS_MAX_CHARS = config('ELEVENLABS_MAX_CHARS', default=2000, cast=int)
 

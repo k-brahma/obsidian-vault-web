@@ -337,7 +337,13 @@ class TestSetupVoiceAgentBuildAgentBody:
         """声・TTS モデル・会話上限を settings から渡すことを確認する。"""
         config = build_agent_body('tool-1', 'gemini-2.5-flash', 'voice-1')['conversation_config']
 
-        assert config['tts'] == {'voice_id': 'voice-1', 'model_id': 'model-1'}
+        assert config['tts'] == {
+            'voice_id': 'voice-1',
+            # 読み上げ（ELEVENLABS_MODEL_ID = 'model-1'）ではなく、会話用の別設定を使う
+            'model_id': 'eleven_v3_conversational',
+            # 日本語で漢数字になるのを避けるため、整形は ElevenLabs 側に任せる
+            'text_normalisation_type': 'elevenlabs',
+        }
         assert config['conversation']['max_duration_seconds'] == 300
 
     def test_disables_interruptions_and_re_engagement(self, voice_settings, settings):
