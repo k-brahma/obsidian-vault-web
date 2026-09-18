@@ -1,4 +1,4 @@
-import api, { refreshTokensSingleFlight, serverLogout } from './api.js'
+import api, { clearAuthTokens, refreshTokensSingleFlight, serverLogout } from './api.js'
 import {
   isAccountDeletedError,
   isAccountDeletedHandled,
@@ -35,48 +35,59 @@ export const isAuthenticated = writable(false)
 class AuthService {
   constructor() {
     this.refreshTimer = null
+    if (typeof document !== 'undefined') {
+      // タブが眠っている間タイマーは当てにならないので、復帰時に見直す。
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return
+        const accessToken = getAuthStorage().getAccessToken()
+        // メモリに access が無いタブ（未ログイン）には維持すべきセッションが無い。
+        if (!accessToken) return
+        this.scheduleTokenRefresh()
+        let remaining = 0
+        try {
+          remaining = (jwtDecode(accessToken).exp || 0) * 1000 - Date.now()
+        } catch {
+          // 壊れた access トークンも refresh が要る。
+        }
+        if (!Number.isFinite(remaining) || remaining < 5 * 60 * 1000) {
+          this.refreshToken().catch(() => {})
+        }
+      })
+    }
   }
 
   /**
    * アクセストークンの自動リフレッシュをスケジュール
-   * トークンの有効期限の85%が経過したタイミングでリフレッシュ
+   * 残り寿命の85%の時点でリフレッシュする（最短でも1分後）。
+   * access トークンを読めないとき（一時的な失敗の直後など）は1分後に再試行する。
    */
   scheduleTokenRefresh() {
-    // 既存のタイマーをクリア
-    if (this.refreshTimer) {
-      clearTimeout(this.refreshTimer)
-    }
+    if (this.refreshTimer) clearTimeout(this.refreshTimer)
+    this.refreshTimer = null
+    if (!getAuthStorage().canRefresh()) return
 
-    const accessToken = getAuthStorage().getAccessToken()
-    if (!accessToken) return
-
+    let refreshTime = 60000
     try {
-      const decoded = jwtDecode(accessToken)
-      const exp = decoded.exp || 0
-      const expiryTime = exp * 1000 // Convert to milliseconds
-      const currentTime = Date.now()
-      const timeUntilExpiry = expiryTime - currentTime
-
-      // 85%の時点でリフレッシュ（最低でも1分前）
-      const refreshTime = Math.max(timeUntilExpiry * 0.85, 60000)
-
-      console.log(`Scheduling token refresh in ${Math.round(refreshTime / 1000 / 60)} minutes`)
-
-      this.refreshTimer = setTimeout(async () => {
-        try {
-          await this.refreshToken()
-          console.log('Token refreshed successfully')
-        } catch (error) {
-          console.error('Failed to refresh token:', error)
-        }
-      }, refreshTime)
-    } catch (error) {
-      console.error('Error scheduling token refresh:', error)
+      const decoded = jwtDecode(getAuthStorage().getAccessToken())
+      const remaining = (decoded.exp || 0) * 1000 - Date.now()
+      if (Number.isFinite(remaining)) refreshTime = Math.max(remaining * 0.85, 60000)
+    } catch {
+      // 1分後の再試行のままにする。
     }
+
+    console.log(`Scheduling token refresh in ${Math.round(refreshTime / 1000 / 60)} minutes`)
+
+    this.refreshTimer = setTimeout(() => {
+      this.refreshToken().catch(() => {})
+    }, refreshTime)
   }
 
   /**
    * トークンをリフレッシュ
+   *
+   * 失敗の扱いは api.js の single-flight が分類する。セッションが無効（401 /
+   * 不正トークン）のときだけローカルの状態が消え、必要ならここで `/login` へ移る。
+   * ネット断・5xx・429 ではトークンも認証状態も保持し、タイマーが後で再試行する。
    */
   async refreshToken({ redirectOnFailure = true } = {}) {
     await ensureAuthStorageReady()
@@ -87,27 +98,38 @@ class AuthService {
     try {
       // api.js の single-flight を共有し、interceptor 経路との二重 refresh を防ぐ。
       const data = await refreshTokensSingleFlight()
-      await this.finalizeAuthentication(data)
+      this.scheduleTokenRefresh()
+      await this.fetchUser({ _skipAuthRedirect: !redirectOnFailure })
       return data
     } catch (error) {
       if (isAccountDeletedError(error)) {
         user.set(null)
         isAuthenticated.set(false)
         if (!isAccountDeletedHandled(error)) {
-          await redirectAfterAccountDeleted(() => getAuthStorage().clearAuthTokens(), error)
+          await redirectAfterAccountDeleted(() => clearAuthTokens(), error)
         }
         throw error
       }
-      // リフレッシュ失敗時はログアウト
-      if (redirectOnFailure) {
-        await this.logout()
-      } else {
-        await getAuthStorage().clearAuthTokens()
-        user.set(null)
-        isAuthenticated.set(false)
+      if (error.sessionInvalid && redirectOnFailure) {
+        // ローカルの状態は api.js で消えている。サーバーログアウトは呼ばない。
+        if (window.location.pathname !== '/login') {
+          window.location.href = '/login'
+        }
       }
       throw error
     }
+  }
+
+  /**
+   * サーバーに触らずローカルのセッションだけを畳む。
+   * refresh が拒否されたときの後始末に使う（他タブの新しいトークンを巻き込まないため）。
+   */
+  async clearLocalSession() {
+    if (this.refreshTimer) clearTimeout(this.refreshTimer)
+    this.refreshTimer = null
+    await clearAuthTokens()
+    user.set(null)
+    isAuthenticated.set(false)
   }
 
   /**
@@ -162,13 +184,13 @@ class AuthService {
    * 現在ログイン中のユーザー情報を取得
    * - APIからユーザー詳細を取得
    * - 取得成功時: ストアを更新してisAuthenticated = true
-   * - 取得失敗時: ストアをクリアしてisAuthenticated = false
+   * - 認証エラー時: ストアをクリア。一時的な通信障害では状態を保持する
    */
-  async fetchUser() {
+  async fetchUser(config = {}) {
     try {
       // 1. 認証付きでユーザー情報APIを呼び出し
       // （api.js のインターセプターが自動的にトークンを付与）
-      const response = await api.get('/auth/me')
+      const response = await api.get('/auth/me', config)
 
       // 2. 🎯 ここがSvelteの魔法！ストア更新
       user.set(response.data) // ユーザー情報をストアに保存
@@ -177,9 +199,11 @@ class AuthService {
       // この瞬間、アプリ全体の $user, $isAuthenticated が自動更新される！
       return response.data
     } catch (error) {
-      // 3. エラー時（トークン無効など）はログアウト状態に
-      user.set(null)
-      isAuthenticated.set(false)
+      // 3. 認証エラーのときだけ未認証にする。一時的な通信障害では状態を保つ。
+      if (error.response?.status === 401 || error.sessionInvalid) {
+        user.set(null)
+        isAuthenticated.set(false)
+      }
       throw error
     }
   }
@@ -209,75 +233,46 @@ class AuthService {
 
     // 2. サーバー側で refresh を失効させる（ローカル削除前に、まだトークンがあるうちに）。
     //    ベストエフォート: 失敗してもローカルログアウトは続行する。
+    //    明示的なログアウトだけがここを通る（refresh の失敗では呼ばない）。
     await serverLogout()
 
-    // 3. 保存されているトークンを削除
-    await getAuthStorage().clearAuthTokens()
+    // 3. 保存されているトークンを削除し、🎯 ストアをクリアする
+    //    （アプリ全体が即座に未認証状態に！）
+    await this.clearLocalSession()
 
-    // 4. 🎯 ストアをクリア（アプリ全体が即座に未認証状態に！）
-    user.set(null)
-    isAuthenticated.set(false)
-
-    // 5. トップページ（ランディング）へ強制移動
+    // 4. トップページ（ランディング）へ強制移動
     window.location.href = '/'
   }
 
   /**
    * 認証状態をチェック
-   * - Cookieにトークンがあるか確認
-   * - access_tokenがあれば fetchUser() でユーザー情報を取得
-   * - access_tokenがなくてもrefresh_tokenがあればリフレッシュを試みる
+   * - メモリに access トークンがあれば fetchUser() でユーザー情報を取得
+   * - 無ければサーバーに refresh を問い合わせてセッションを復元する
+   *   （Web では refresh は httpOnly Cookie なので JS からは有無を判定できない）
+   *
+   * 失敗してもここではリダイレクトしない。各画面の既存ガードに任せる。
    *
    * @returns {Promise<boolean>} - 認証状態
    *
-   * 使用場面: アプリ起動時（App.svelte の onMount）
+   * 使用場面: アプリ起動時（+layout.svelte の onMount）
    */
   async checkAuth() {
     await ensureAuthStorageReady()
+    const storage = getAuthStorage()
 
-    // 1. auth storage からアクセストークンとリフレッシュトークンを取得
-    const accessToken = getAuthStorage().getAccessToken()
-    const canRefresh = getAuthStorage().canRefresh()
-
-    if (accessToken) {
-      try {
-        // 2. アクセストークンがあれば、ユーザー情報を取得してストア更新
-        await this.fetchUser()
-
-        // 3. トークンリフレッシュをスケジュール
-        this.scheduleTokenRefresh()
-
-        return true
-      } catch (error) {
-        // 4. アクセストークンが無効な場合、リフレッシュトークンで試みる
-        if (canRefresh) {
-          try {
-            await this.refreshToken({ redirectOnFailure: false })
-            await this.fetchUser()
-            return true
-          } catch (refreshError) {
-            console.error('Failed to refresh token on checkAuth:', refreshError)
-            return false
-          }
-        }
-        return false
-      }
-    }
-
-    // 5. アクセストークンがないが、リフレッシュトークンがある場合
-    if (canRefresh) {
-      try {
+    try {
+      if (storage.getAccessToken()) {
+        await this.fetchUser({ _skipAuthRedirect: true })
+      } else {
+        // access トークンはメモリにしか無いので、ページ読み込みは必ずここを通る。
+        if (!storage.canRefresh()) return false
         await this.refreshToken({ redirectOnFailure: false })
-        await this.fetchUser()
-        return true
-      } catch (error) {
-        console.error('Failed to refresh token on checkAuth:', error)
-        return false
       }
+      this.scheduleTokenRefresh()
+      return true
+    } catch {
+      return false
     }
-
-    // 6. 両方のトークンがない場合は未認証
-    return false
   }
 }
 
