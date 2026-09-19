@@ -742,6 +742,23 @@ class TestVaultApiSpeakChatMessage:
 
         assert client.get(url, **auth_headers).json()['messages'][0]['has_audio'] is True
 
+    def test_returns_502_when_audio_storage_save_fails(
+        self, client, auth_headers, vault_config, assistant_message, fake_synthesize, monkeypatch
+    ):
+        """音声保存先が失敗したら 502 にして DB に保存済み扱いを残さないことを確認する。"""
+
+        def _fail_save(*args, **kwargs):
+            raise OSError('storage denied')
+
+        monkeypatch.setattr(type(assistant_message.audio), 'save', _fail_save)
+
+        response = self._speak(client, auth_headers, assistant_message)
+
+        assert response.status_code == 502
+        assert response.json() == {'detail': 'speech synthesis failed'}
+        assistant_message.refresh_from_db()
+        assert assistant_message.audio.name == ''
+
     def test_returns_503_when_not_configured(
         self, client, auth_headers, vault_config, assistant_message, settings
     ):

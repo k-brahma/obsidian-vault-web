@@ -556,7 +556,11 @@ def speak_chat_message(request, thread_id: int, message_id: int):
         raise HttpError(502, SPEECH_FAILED_DETAIL) from None
 
     # upload_to が発言 id からパスを決めるので、ここでの名前は拡張子だけ使われる
-    message.audio.save(f'speech{AUDIO_SUFFIX}', ContentFile(audio), save=True)
+    try:
+        message.audio.save(f'speech{AUDIO_SUFFIX}', ContentFile(audio), save=True)
+    except OSError:
+        logger.exception('Failed to save chat audio (message=%s)', message.id)
+        raise HttpError(502, SPEECH_FAILED_DETAIL) from None
     return _audio_response(audio, cached=False)
 
 

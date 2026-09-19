@@ -13,6 +13,7 @@ from pathlib import Path
 from django.conf import settings
 from django.core.files.storage import FileSystemStorage, storages
 from django.utils.functional import cached_property
+from storages.backends.s3 import S3Storage
 
 #: ``STORAGES`` のエイリアス名。
 VAULT_AUDIO_STORAGE_ALIAS = 'vault_audio'
@@ -34,6 +35,26 @@ class PrivateMediaStorage(FileSystemStorage):
 
     def url(self, name):
         raise ValueError('private media has no public URL')
+
+
+class R2VaultAudioStorage(S3Storage):
+    """Cloudflare R2 に読み上げ音声を非公開保存する storage backend。"""
+
+    bucket_name = settings.R2_MEDIA_BUCKET_NAME
+    location = settings.R2_VAULT_AUDIO_LOCATION
+    access_key = settings.R2_ACCESS_KEY_ID
+    secret_key = settings.R2_SECRET_ACCESS_KEY
+    endpoint_url = settings.R2_ENDPOINT_URL
+    region_name = settings.R2_REGION_NAME
+    addressing_style = settings.R2_ADDRESSING_STYLE
+    signature_version = 's3v4'
+    default_acl = None
+    file_overwrite = False
+    querystring_auth = False
+    custom_domain = None
+
+    def url(self, name, parameters=None, expire=None, http_method=None):
+        raise ValueError('private audio has no public URL')
 
 
 def vault_audio_storage():
