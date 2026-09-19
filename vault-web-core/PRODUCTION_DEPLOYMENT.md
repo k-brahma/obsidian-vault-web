@@ -26,11 +26,33 @@
 - `DB_NAME` / `DB_USER` / `DB_PASSWORD`（生成した値）
 - `FIELD_ENCRYPTION_KEY`（本番用 Fernet キー）
 - `ANTHROPIC_API_KEY`（必要なら `ANTHROPIC_WORKSPACE_ID`）、`OPENAI_API_KEY`
+- `ELEVENLABS_API_KEY`（読み上げを使う場合）
+- 読み上げ音声の保存先として Cloudflare R2 を使うため、`USE_R2_MEDIA=True`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_MEDIA_BUCKET_NAME`
 - vault の接続情報は `.env` には無い（ユーザーごとに DB。`/settings/vault` で設定）
 - `EMAIL_SERVICE_PROVIDER=amazon_ses` と SES の認証情報（使う場合）
 - `JWT_ACCESS_TOKEN_LIFETIME_MINUTES`, `JWT_REFRESH_TOKEN_LIFETIME_DAYS`, `MAX_UPLOAD_SIZE`
 
 Google OAuth は第1段階では未設定でよい（email/password + MFA でログインする）。
+
+### Cloudflare R2
+読み上げ音声は vault の内容から生成されるため、公開 URL では配信しない。Django の
+`vault_audio` storage alias だけを R2 に向け、API が認可後に storage から読み出して返す。
+
+`.env` には以下を設定する。
+
+```bash
+USE_R2_MEDIA=True
+R2_ACCOUNT_ID=<Cloudflare account id>
+R2_ACCESS_KEY_ID=<R2 API token access key id>
+R2_SECRET_ACCESS_KEY=<R2 API token secret>
+R2_MEDIA_BUCKET_NAME=<bucket name>
+R2_REGION_NAME=auto
+R2_ADDRESSING_STYLE=path
+R2_VAULT_AUDIO_LOCATION=private/audio
+```
+
+Cloudflare 側では R2 の S3 API token を作成し、権限は Object Read & Write、
+対象 bucket は `R2_MEDIA_BUCKET_NAME` の bucket に限定する。
 
 ## デプロイ手順
 1. リポジトリを配置する
@@ -38,6 +60,11 @@ Google OAuth は第1段階では未設定でよい（email/password + MFA でロ
    ```bash
    cd /home/webapp/obsidian-vault-web/vault-web-core
    docker compose -f docker-compose.yml -f docker-compose.proxy.yml up -d --build
+   ```
+   `docker-compose.proxy.yml` では backend 起動時に `python manage.py migrate --noinput`
+   も実行される。手動で確認する場合は次を実行する。
+   ```bash
+   docker compose -f docker-compose.yml -f docker-compose.proxy.yml exec backend python manage.py showmigrations vault
    ```
 3. nginx-proxy 側に `conf.d/vault-web.conf`（`server_name vault.example.com`、`/api/` → `vault-web-backend:8000`、それ以外 → `vault-web-frontend:3000`）を追加し、ネットワークを接続する
    ```bash

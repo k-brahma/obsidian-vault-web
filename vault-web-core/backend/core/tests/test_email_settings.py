@@ -1,6 +1,9 @@
 import importlib
 import sys
 
+import pytest
+from django.core.exceptions import ImproperlyConfigured
+
 
 def reload_settings_module():
     sys.modules.pop('core.settings', None)
@@ -73,3 +76,56 @@ def test_prod_preserves_sendgrid_config_when_selected(monkeypatch):
 
     assert settings.EMAIL_BACKEND == 'anymail.backends.sendgrid.EmailBackend'
     assert settings.ANYMAIL['SENDGRID_API_KEY'] == 'test-key'
+
+
+def test_vault_audio_storage_defaults_to_private_local_storage(monkeypatch):
+    """R2 未設定では読み上げ音声を private media storage に保存することを確認する。"""
+    monkeypatch.setenv('SECRET_KEY', 'test-secret')
+    monkeypatch.setenv('FIELD_ENCRYPTION_KEY', 'test-field-key')
+    monkeypatch.setenv('ENV', 'PROD')
+    monkeypatch.delenv('USE_R2_MEDIA', raising=False)
+
+    settings = reload_settings_module()
+
+    assert settings.STORAGES['vault_audio'] == {
+        'BACKEND': 'vault.storage.PrivateMediaStorage',
+    }
+
+
+def test_vault_audio_storage_r2_requires_bucket_and_endpoint(monkeypatch):
+    """R2 有効時に bucket か endpoint が無ければ起動時に止めることを確認する。"""
+    monkeypatch.setenv('SECRET_KEY', 'test-secret')
+    monkeypatch.setenv('FIELD_ENCRYPTION_KEY', 'test-field-key')
+    monkeypatch.setenv('ENV', 'PROD')
+    monkeypatch.setenv('USE_R2_MEDIA', 'True')
+    monkeypatch.setenv('R2_ACCOUNT_ID', 'account-1')
+    monkeypatch.delenv('R2_MEDIA_BUCKET_NAME', raising=False)
+
+    with pytest.raises(ImproperlyConfigured):
+        reload_settings_module()
+
+
+def test_vault_audio_storage_uses_r2_when_enabled(monkeypatch):
+    """R2 有効時は読み上げ音声だけを R2 storage に差し替えることを確認する。"""
+    monkeypatch.setenv('SECRET_KEY', 'test-secret')
+    monkeypatch.setenv('FIELD_ENCRYPTION_KEY', 'test-field-key')
+    monkeypatch.setenv('ENV', 'PROD')
+    monkeypatch.setenv('USE_R2_MEDIA', 'True')
+    monkeypatch.setenv('R2_ACCOUNT_ID', 'account-1')
+    monkeypatch.setenv('R2_ACCESS_KEY_ID', 'r2-key')
+    monkeypatch.setenv('R2_SECRET_ACCESS_KEY', 'r2-secret')
+    monkeypatch.setenv('R2_MEDIA_BUCKET_NAME', 'media-bucket')
+
+    settings = reload_settings_module()
+
+    assert settings.R2_ENDPOINT_URL == 'https://account-1.r2.cloudflarestorage.com'
+    assert settings.R2_REGION_NAME == 'auto'
+    assert settings.R2_ADDRESSING_STYLE == 'path'
+    assert settings.R2_MEDIA_BUCKET_NAME == 'media-bucket'
+    assert settings.R2_VAULT_AUDIO_LOCATION == 'private/audio'
+    assert settings.STORAGES['default'] == {
+        'BACKEND': 'django.core.files.storage.FileSystemStorage',
+    }
+    assert settings.STORAGES['vault_audio'] == {
+        'BACKEND': 'vault.storage.R2VaultAudioStorage',
+    }

@@ -444,14 +444,30 @@ MAX_UPLOAD_SIZE = config('MAX_UPLOAD_SIZE', default=10485760, cast=int)  # 10MB 
 #
 # AI コンシェルジュの読み上げ音声（vault の内容から生成されるので非公開）は
 # ``vault_audio`` エイリアス経由で保存する。既定は MEDIA_ROOT/private/ 配下の
-# ローカル保存（DEBUG の media 配信からも除外する。core/urls.py 参照）。本番で
-# R2（S3 互換）へ置くときは、このエイリアスの BACKEND を django-storages の
-# ``storages.backends.s3.S3Storage`` に差し替える（TODO.md 参照）。
+# ローカル保存（DEBUG の media 配信からも除外する。core/urls.py 参照）。
 STORAGES = {
     'default': {'BACKEND': 'django.core.files.storage.FileSystemStorage'},
     'staticfiles': {'BACKEND': 'django.contrib.staticfiles.storage.StaticFilesStorage'},
     'vault_audio': {'BACKEND': 'vault.storage.PrivateMediaStorage'},
 }
+
+USE_R2_MEDIA = config('USE_R2_MEDIA', default=False, cast=bool)
+R2_ACCOUNT_ID = config('R2_ACCOUNT_ID', default='')
+R2_ACCESS_KEY_ID = config('R2_ACCESS_KEY_ID', default='')
+R2_SECRET_ACCESS_KEY = config('R2_SECRET_ACCESS_KEY', default='')
+R2_ENDPOINT_URL = config('R2_ENDPOINT_URL', default='') or (
+    f'https://{R2_ACCOUNT_ID}.r2.cloudflarestorage.com' if R2_ACCOUNT_ID else ''
+)
+R2_REGION_NAME = config('R2_REGION_NAME', default='auto')
+R2_ADDRESSING_STYLE = config('R2_ADDRESSING_STYLE', default='path')
+R2_MEDIA_BUCKET_NAME = config('R2_MEDIA_BUCKET_NAME', default='')
+R2_VAULT_AUDIO_LOCATION = config('R2_VAULT_AUDIO_LOCATION', default='private/audio')
+if USE_R2_MEDIA:
+    if not (R2_MEDIA_BUCKET_NAME and R2_ENDPOINT_URL):
+        raise ImproperlyConfigured(
+            'USE_R2_MEDIA requires R2_MEDIA_BUCKET_NAME and R2_ACCOUNT_ID (or R2_ENDPOINT_URL)'
+        )
+    STORAGES['vault_audio'] = {'BACKEND': 'vault.storage.R2VaultAudioStorage'}
 
 # Logging configuration
 LOGGING = {
