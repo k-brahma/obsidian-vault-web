@@ -27,6 +27,7 @@
 - `FIELD_ENCRYPTION_KEY`（本番用 Fernet キー）
 - `ANTHROPIC_API_KEY`（必要なら `ANTHROPIC_WORKSPACE_ID`）、`OPENAI_API_KEY`
 - `ELEVENLABS_API_KEY`（読み上げを使う場合）
+- `ELEVENLABS_AGENT_ID`, `VOICE_TOOL_SECRET`（音声対話 `/voice` を使う場合。`manage.py setup_voice_agent` で Agent を作り、出力された ID を写す）
 - 読み上げ音声の保存先として Cloudflare R2 を使うため、`USE_R2_MEDIA=True`, `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_MEDIA_BUCKET_NAME`
 - vault の接続情報は `.env` には無い（ユーザーごとに DB。`/settings/vault` で設定）
 - `EMAIL_SERVICE_PROVIDER=amazon_ses` と SES の認証情報（使う場合）
