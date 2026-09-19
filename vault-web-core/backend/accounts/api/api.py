@@ -21,6 +21,7 @@ from ninja import Body, Router, Schema, Status
 from ninja.errors import HttpError
 from ninja.throttling import AnonRateThrottle
 from ninja_jwt.exceptions import TokenError
+from ninja_jwt.token_blacklist.models import BlacklistedToken, OutstandingToken
 from ninja_jwt.tokens import RefreshToken
 
 from ..account_deletion import (
@@ -224,6 +225,68 @@ def _resolve_google_redirect_uri(redirect_uri: str | None) -> str:
 
 def _grant_initial_credits_if_verified(user: CustomUser) -> None:
     """課金機能を持たないため何もしない（呼び出し箇所は vault-web 互換のまま残す）。"""
+
+
+def _revoke_all_refresh_tokens(user: CustomUser) -> None:
+    """ユーザーに発行済みの refresh トークンをすべて blacklist する（全端末のセッション失効）。"""
+    for outstanding in OutstandingToken.objects.filter(user=user):
+        BlacklistedToken.objects.get_or_create(token=outstanding)
+
+
+def _resolve_google_user(*, google_id: str, email: str, email_verified: bool) -> CustomUser:
+    """Google で確認できた本人に対応する既存ユーザーを返す（新規作成はしない）。
+
+    アカウント乗っ取りを防ぐための規則:
+
+    - Google がメールアドレスを確認していなければ、連携もログインもしない。
+    - 連携済みのユーザーは Google の ``sub`` で探す（メールは再割り当てされうるため）。
+    - メールが一致しても、別の ``sub`` に連携済みのアカウントには入れない。
+    - メール未確認の既存アカウントに連携するときは、そのアカウントのパスワードと
+      発行済みセッションを無効にする。未確認のアカウントは、メールの持ち主ではない
+      第三者が先回りで登録したものかもしれず、そのパスワードを残すと連携後に
+      乗っ取られるため。
+
+    :raises HttpError: メール未確認なら 400。連携先の既存アカウントが無い、または
+        別の Google アカウントに連携済みなら、それぞれ 403 / 400。
+    """
+    if email_verified is not True:
+        raise HttpError(400, 'Google account email is not verified')
+
+    user = CustomUser.objects.filter(google_id=google_id).first()
+    if user:
+        if not user.email_verified:
+            user.email_verified = True
+            user.save(update_fields=['email_verified'])
+            _grant_initial_credits_if_verified(user)
+        return user
+
+    # Existing accounts may use Google login, but OAuth must never create an account.
+    user = CustomUser.objects.filter(email=email).first()
+    if user is None:
+        raise HttpError(403, 'Account registration is disabled')
+    if user.google_id:
+        raise HttpError(400, 'This email is linked to a different Google account')
+
+    became_verified = False
+    with transaction.atomic():
+        user.google_id = google_id
+        user.oauth_provider = 'google'
+        if not user.email_verified:
+            # 先回り登録されたアカウントかもしれない。パスワードと既存セッションを無効にする。
+            user.set_unusable_password()
+            user.email_verification_token = None
+            user.password_reset_token = None
+            user.email_verified = True
+            became_verified = True
+            _revoke_all_refresh_tokens(user)
+            logger.warning(
+                'Linked Google to an unverified account; password and sessions revoked: user_id=%s',
+                user.id,
+            )
+        user.save()
+    if became_verified:
+        _grant_initial_credits_if_verified(user)
+    return user
 
 
 def _google_oauth_error_payload(response) -> dict:
@@ -465,30 +528,11 @@ def google_auth(request, response: HttpResponse, data: GoogleAuthSchema):
             data.credential, google_requests.Request(), settings.GOOGLE_CLIENT_ID
         )
 
-        email = idinfo['email']
-        google_id = idinfo['sub']
-        # Check if user exists
-        user = CustomUser.objects.filter(email=email).first()
-        became_verified = False
-
-        if user:
-            # Update Google ID if not set
-            update_fields = []
-            if not user.google_id:
-                user.google_id = google_id
-                user.oauth_provider = 'google'
-                update_fields.extend(['google_id', 'oauth_provider'])
-            if not user.email_verified:
-                user.email_verified = True
-                became_verified = True
-                update_fields.append('email_verified')
-            if update_fields:
-                user.save(update_fields=update_fields)
-        else:
-            raise HttpError(403, 'Account registration is disabled')
-
-        if became_verified:
-            _grant_initial_credits_if_verified(user)
+        user = _resolve_google_user(
+            google_id=idinfo['sub'],
+            email=idinfo['email'],
+            email_verified=idinfo.get('email_verified') is True,
+        )
         return _token_response(response, get_tokens_for_user(user))
 
     except ValueError:
@@ -883,39 +927,21 @@ def google_callback(request, response: HttpResponse, data: GoogleCallbackSchema)
         userinfo_response.raise_for_status()
         userinfo = userinfo_response.json()
 
-        # Existing accounts may use Google login, but OAuth must never create an account.
-        user = CustomUser.objects.filter(google_id=userinfo['id']).first()
-        if not user:
-            user = CustomUser.objects.filter(email=userinfo['email']).first()
-        if not user:
-            raise HttpError(403, 'Account registration is disabled')
+        user = _resolve_google_user(
+            google_id=userinfo['id'],
+            email=userinfo['email'],
+            email_verified=userinfo.get('verified_email') is True,
+        )
 
-        with transaction.atomic():
-            became_verified = False
-            if not user.google_id:
-                user.google_id = userinfo['id']
-                user.oauth_provider = 'google'
-                if userinfo.get('verified_email', False) and not user.email_verified:
-                    user.email_verified = True
-                    became_verified = True
-                user.save()
-            else:
-                # User already exists with this Google ID
-                # Update email verification status if verified through Google
-                if userinfo.get('verified_email', False) and not user.email_verified:
-                    user.email_verified = True
-                    became_verified = True
-                    user.save()
+        user.last_login = timezone.now()
+        user.save(update_fields=['last_login'])
 
-            if became_verified:
-                _grant_initial_credits_if_verified(user)
-            user.last_login = timezone.now()
-            user.save(update_fields=['last_login'])
+        # Generate JWT tokens
+        jwt_tokens = get_tokens_for_user(user)
 
-            # Generate JWT tokens
-            jwt_tokens = get_tokens_for_user(user)
-
-            return _token_response(response, {
+        return _token_response(
+            response,
+            {
                 'access': jwt_tokens['access'],
                 'refresh': jwt_tokens['refresh'],
                 'user': UserSchema(
@@ -928,7 +954,8 @@ def google_callback(request, response: HttpResponse, data: GoogleCallbackSchema)
                     timezone=user.timezone,
                     locale=user.locale,
                 ),
-            })
+            },
+        )
 
     except requests.RequestException as e:
         logger.warning(

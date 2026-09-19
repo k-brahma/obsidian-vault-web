@@ -140,6 +140,7 @@ class TestGoogleAuthEndpoint:
                 'email': 'googleuser@example.com',
                 'sub': 'google_user_id_123',
                 'name': 'Google User',
+                'email_verified': True,
             }
 
             response = client.post(
@@ -164,6 +165,7 @@ class TestGoogleAuthEndpoint:
                 'email': 'existinguser@example.com',
                 'sub': 'google_user_id_456',
                 'name': 'Existing User',
+                'email_verified': True,
             }
 
             with patch('accounts.api.api.get_tokens_for_user') as mock_get_tokens:
@@ -184,6 +186,8 @@ class TestGoogleAuthEndpoint:
                 assert existing_user.google_id == 'google_user_id_456'
                 assert existing_user.oauth_provider == 'google'
                 assert existing_user.email_verified is True
+                # 未確認アカウントへの連携なので、先回り登録者のパスワードは無効化される。
+                assert existing_user.has_usable_password() is False
 
     @override_settings(GOOGLE_CLIENT_ID='test_client_id')
     def test_google_auth_existing_verified_user_repeat_login(self, client):
@@ -200,6 +204,7 @@ class TestGoogleAuthEndpoint:
                 'email': 'verifiedgoogle@example.com',
                 'sub': 'google_user_id_789',
                 'name': 'Verified User',
+                'email_verified': True,
             }
 
             with patch('accounts.api.api.get_tokens_for_user') as mock_get_tokens:
