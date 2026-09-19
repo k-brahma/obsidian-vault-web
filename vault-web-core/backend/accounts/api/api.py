@@ -147,11 +147,19 @@ def _send_templated_email(
     )
 
 
-# Google OAuth の CSRF 対策用 state。/google/login で発行してキャッシュに載せ、
-# コールバックで 1 回だけ検証・消費する。session を持たない SPA 経路でも、
-# 「サーバーが最近発行した state か」を確認することでログイン CSRF を抑止する。
+# Google OAuth の CSRF 対策用 state（RFC 6749 §10.12）。/google/login で発行して
+# キャッシュに載せ、同じ値を httpOnly Cookie にも入れてフローを始めたブラウザに結び付ける。
+# コールバックでは「送られた state が Cookie と一致し、かつサーバーが発行した未使用の
+# state か」を確かめてから 1 回だけ消費する。キャッシュだけだと、攻撃者が自分で得た
+# code と state を被害者のブラウザに踏ませて、攻撃者のアカウントでログインさせられる。
 GOOGLE_OAUTH_STATE_PREFIX = 'google_oauth_state:'
 GOOGLE_OAUTH_STATE_TTL_SECONDS = 600
+GOOGLE_OAUTH_STATE_COOKIE_NAME = 'google_oauth_state'
+# SvelteKit の /auth/google/callback ページがこの API に code と state を POST する。
+# Cookie はその POST にだけ付けばよい。
+GOOGLE_OAUTH_STATE_COOKIE_PATH = '/api/auth/google/callback'
+# Google からの戻りはサイトを跨ぐトップレベル遷移なので、Strict ではなく Lax にする。
+GOOGLE_OAUTH_STATE_COOKIE_SAMESITE = 'Lax'
 
 
 def _issue_google_oauth_state() -> str:
@@ -161,13 +169,40 @@ def _issue_google_oauth_state() -> str:
     return state
 
 
-def _consume_google_oauth_state(state: str | None) -> bool:
+def _set_google_oauth_state_cookie(response: HttpResponse, state: str) -> None:
+    """発行した state を、フローを始めたブラウザの httpOnly Cookie に結び付ける。"""
+    response.set_cookie(
+        GOOGLE_OAUTH_STATE_COOKIE_NAME,
+        state,
+        max_age=GOOGLE_OAUTH_STATE_TTL_SECONDS,
+        path=GOOGLE_OAUTH_STATE_COOKIE_PATH,
+        httponly=True,
+        secure=settings.ENV == 'PROD',
+        samesite=GOOGLE_OAUTH_STATE_COOKIE_SAMESITE,
+    )
+
+
+def _delete_google_oauth_state_cookie(response: HttpResponse) -> None:
+    response.delete_cookie(
+        GOOGLE_OAUTH_STATE_COOKIE_NAME,
+        path=GOOGLE_OAUTH_STATE_COOKIE_PATH,
+        samesite=GOOGLE_OAUTH_STATE_COOKIE_SAMESITE,
+    )
+
+
+def _consume_google_oauth_state(state: str | None, bound_state: str | None) -> bool:
     """コールバックで受け取った state を検証し、単回使用で消費する。
 
-    :return: サーバーが発行済みで未使用の state なら ``True``。未知・期限切れ・
-        使用済みなら ``False``。
+    :param state: コールバックが受け取った state。
+    :param bound_state: フローを始めたブラウザの Cookie に入っている state。
+    :return: Cookie と一致し、サーバーが発行済みで未使用の state なら ``True``。
+        Cookie が無い・一致しない・未知・期限切れ・使用済みなら ``False``。
+        Cookie と一致しないときはキャッシュを消費しない（同じブラウザで進行中の
+        正規のフローを、踏まされた URL で潰さないため）。
     """
-    if not state:
+    if not state or not bound_state:
+        return False
+    if not secrets.compare_digest(state.encode(), bound_state.encode()):
         return False
     key = f'{GOOGLE_OAUTH_STATE_PREFIX}{state}'
     if cache.get(key) is None:
@@ -776,8 +811,11 @@ def change_password(request, data: PasswordChangeSchema):
 
 # Google OAuth endpoints
 @router.get('/google/login', response=dict)
-def google_login(request, redirect_uri: str | None = None):
-    """Initiate Google OAuth flow"""
+def google_login(request, response: HttpResponse, redirect_uri: str | None = None):
+    """Google OAuth を開始する。
+
+    state を発行し、同じ値を httpOnly Cookie にも入れて、このブラウザに結び付ける。
+    """
     auth_url = 'https://accounts.google.com/o/oauth2/v2/auth'
 
     # Check if Google OAuth is configured
@@ -798,6 +836,7 @@ def google_login(request, redirect_uri: str | None = None):
     }
 
     url = f'{auth_url}?{urllib.parse.urlencode(params)}'
+    _set_google_oauth_state_cookie(response, state)
     return {'auth_url': url, 'state': state}
 
 
@@ -809,12 +848,16 @@ def google_login(request, redirect_uri: str | None = None):
 def google_callback(request, response: HttpResponse, data: GoogleCallbackSchema):
     """Google OAuth コールバックを処理する。
 
-    認可コードを交換する前に、``/google/login`` で発行した state を検証・消費して
-    ログイン CSRF を防ぐ。state 検証は try の外で行い、専用のエラーメッセージを返す。
+    認可コードを交換する前に、``/google/login`` で発行した state を、フローを始めた
+    ブラウザの Cookie と照合してから消費し、ログイン CSRF を防ぐ。state 検証は try の
+    外で行い、専用のエラーメッセージを返す。
     """
     reject_cross_site_request(request)
-    if not _consume_google_oauth_state(data.state):
+    bound_state = request.COOKIES.get(GOOGLE_OAUTH_STATE_COOKIE_NAME)
+    if not _consume_google_oauth_state(data.state, bound_state):
         raise HttpError(400, 'Invalid or expired OAuth state')
+    # state は消費済みなので、この後のコード交換が失敗しても Cookie は不要になる。
+    _delete_google_oauth_state_cookie(response)
 
     try:
         resolved_redirect_uri = _resolve_google_redirect_uri(data.redirect_uri)

@@ -14,7 +14,12 @@ from django.test import Client, override_settings
 from django.utils import timezone
 from ninja.testing import TestClient
 
-from accounts.api.api import GOOGLE_OAUTH_STATE_PREFIX, router
+from accounts.api.api import (
+    GOOGLE_OAUTH_STATE_COOKIE_NAME,
+    GOOGLE_OAUTH_STATE_COOKIE_PATH,
+    GOOGLE_OAUTH_STATE_PREFIX,
+    router,
+)
 from accounts.auth import get_tokens_for_user
 from accounts.mfa_temp_tokens import set_mfa_temp_cache_data
 from accounts.models import AccountDeletionAuditLog, MFASettings
@@ -23,14 +28,17 @@ User = get_user_model()
 
 
 @pytest.fixture
-def valid_state():
-    """/google/login が発行済みの有効な Google OAuth state をキャッシュに用意して返す。
+def valid_state(client):
+    """/google/login が発行済みの有効な Google OAuth state を用意して返す。
 
     コールバックは CSRF 対策で state 検証を必須とするため、各テストはこの fixture で
-    得た state を payload に含める。複数のテストクラスから使うためモジュール直下に置く。
+    得た state を payload に含める。state はキャッシュに載せ、同じ値を ``client`` の
+    Cookie にも入れて「フローを始めたブラウザ」を再現する。``client`` は各テストクラスの
+    fixture が解決される。複数のテストクラスから使うためモジュール直下に置く。
     """
     state = 'test-oauth-state'
     cache.set(f'{GOOGLE_OAUTH_STATE_PREFIX}{state}', True, timeout=600)
+    client.cookies[GOOGLE_OAUTH_STATE_COOKIE_NAME] = state
     return state
 
 
@@ -699,6 +707,27 @@ class TestGoogleLoginEndpoint:
         data = json.loads(response.content)
         assert data['error'] == 'Google OAuth not configured'
 
+    @override_settings(GOOGLE_CLIENT_ID='test_client_id')
+    def test_google_login_binds_state_to_browser_cookie(self, client):
+        """発行した state を、Callback への POST にだけ付く httpOnly・Lax の Cookie に入れる。"""
+        response = client.get('/api/auth/google/login')
+
+        state = json.loads(response.content)['state']
+        cookie = response.cookies[GOOGLE_OAUTH_STATE_COOKIE_NAME]
+        assert cookie.value == state
+        assert cookie['httponly'] is True
+        assert cookie['samesite'] == 'Lax'
+        assert cookie['path'] == GOOGLE_OAUTH_STATE_COOKIE_PATH
+        assert cookie['max-age'] == 600
+        assert not cookie['secure']
+        assert cache.get(f'{GOOGLE_OAUTH_STATE_PREFIX}{state}') is True
+
+    @override_settings(GOOGLE_CLIENT_ID='test_client_id', ENV='PROD')
+    def test_google_login_state_cookie_is_secure_in_prod(self, client):
+        response = client.get('/api/auth/google/login')
+
+        assert response.cookies[GOOGLE_OAUTH_STATE_COOKIE_NAME]['secure'] is True
+
 
 @pytest.mark.django_db
 class TestGoogleCallbackEndpoint:
@@ -954,6 +983,136 @@ class TestGoogleCallbackEndpoint:
             assert response.status_code == 400
             data = json.loads(response.content)
             assert 'Failed to complete Google authentication' in data['detail']
+
+    @override_settings(
+        GOOGLE_CLIENT_ID='test_client_id',
+        GOOGLE_CLIENT_SECRET='test_client_secret',
+        GOOGLE_REDIRECT_URI='http://localhost:5173/auth/google/callback',
+    )
+    def test_google_callback_accepts_state_bound_to_this_browser(self, client):
+        """/google/login で Cookie を受け取ったブラウザからの Callback は成功し、Cookie を消す。"""
+        User.objects.create_user(
+            email='statebound@example.com', password='password123', email_verified=True
+        )
+        state = json.loads(client.get('/api/auth/google/login').content)['state']
+
+        mock_token_response = Mock()
+        mock_token_response.json.return_value = {'access_token': 'google_access_token'}
+        mock_token_response.raise_for_status = Mock()
+        mock_userinfo_response = Mock()
+        mock_userinfo_response.json.return_value = {
+            'id': 'google_state_bound',
+            'email': 'statebound@example.com',
+            'name': 'State Bound',
+            'verified_email': True,
+        }
+        mock_userinfo_response.raise_for_status = Mock()
+
+        with (
+            patch('accounts.api.api.requests.post', return_value=mock_token_response),
+            patch('accounts.api.api.requests.get', return_value=mock_userinfo_response),
+        ):
+            response = client.post(
+                '/api/auth/google/callback',
+                data=json.dumps({'code': 'victim_code', 'state': state}),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 200
+        cleared = response.cookies[GOOGLE_OAUTH_STATE_COOKIE_NAME]
+        assert cleared.value == ''
+        assert cleared['max-age'] == 0
+        assert cleared['path'] == GOOGLE_OAUTH_STATE_COOKIE_PATH
+        assert cache.get(f'{GOOGLE_OAUTH_STATE_PREFIX}{state}') is None
+
+    @override_settings(
+        GOOGLE_CLIENT_ID='test_client_id',
+        GOOGLE_CLIENT_SECRET='test_client_secret',
+        GOOGLE_REDIRECT_URI='http://localhost:5173/auth/google/callback',
+    )
+    def test_google_callback_rejects_state_without_cookie(self, client):
+        """ログイン CSRF: 攻撃者の code と state を Cookie の無いブラウザに踏ませても通らない。"""
+        attacker_state = json.loads(Client().get('/api/auth/google/login').content)['state']
+
+        with patch('accounts.api.api.requests.post') as mock_post:
+            response = client.post(
+                '/api/auth/google/callback',
+                data=json.dumps({'code': 'attacker_code', 'state': attacker_state}),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 400
+        assert json.loads(response.content)['detail'] == 'Invalid or expired OAuth state'
+        mock_post.assert_not_called()
+
+    @override_settings(
+        GOOGLE_CLIENT_ID='test_client_id',
+        GOOGLE_CLIENT_SECRET='test_client_secret',
+        GOOGLE_REDIRECT_URI='http://localhost:5173/auth/google/callback',
+    )
+    def test_google_callback_rejects_state_from_another_flow(self, client):
+        """自分のフローの Cookie があっても別フローの state は通らず、自分の state は残る。"""
+        victim_state = json.loads(client.get('/api/auth/google/login').content)['state']
+        attacker_state = json.loads(Client().get('/api/auth/google/login').content)['state']
+
+        with patch('accounts.api.api.requests.post') as mock_post:
+            response = client.post(
+                '/api/auth/google/callback',
+                data=json.dumps({'code': 'attacker_code', 'state': attacker_state}),
+                content_type='application/json',
+            )
+
+        assert response.status_code == 400
+        assert json.loads(response.content)['detail'] == 'Invalid or expired OAuth state'
+        mock_post.assert_not_called()
+        assert cache.get(f'{GOOGLE_OAUTH_STATE_PREFIX}{victim_state}') is True
+
+    @override_settings(
+        GOOGLE_CLIENT_ID='test_client_id',
+        GOOGLE_CLIENT_SECRET='test_client_secret',
+        GOOGLE_REDIRECT_URI='http://localhost:5173/auth/google/callback',
+    )
+    def test_google_callback_rejects_replayed_state(self, client):
+        """使用済みの state は、Cookie を付け直して送り直しても通らない。"""
+        User.objects.create_user(
+            email='replaystate@example.com', password='password123', email_verified=True
+        )
+        state = json.loads(client.get('/api/auth/google/login').content)['state']
+
+        mock_token_response = Mock()
+        mock_token_response.json.return_value = {'access_token': 'google_access_token'}
+        mock_token_response.raise_for_status = Mock()
+        mock_userinfo_response = Mock()
+        mock_userinfo_response.json.return_value = {
+            'id': 'google_replay',
+            'email': 'replaystate@example.com',
+            'name': 'Replay State',
+            'verified_email': True,
+        }
+        mock_userinfo_response.raise_for_status = Mock()
+
+        with (
+            patch('accounts.api.api.requests.post', return_value=mock_token_response),
+            patch('accounts.api.api.requests.get', return_value=mock_userinfo_response),
+        ):
+            first = client.post(
+                '/api/auth/google/callback',
+                data=json.dumps({'code': 'victim_code', 'state': state}),
+                content_type='application/json',
+            )
+        assert first.status_code == 200
+
+        client.cookies[GOOGLE_OAUTH_STATE_COOKIE_NAME] = state
+        with patch('accounts.api.api.requests.post') as mock_post:
+            replay = client.post(
+                '/api/auth/google/callback',
+                data=json.dumps({'code': 'victim_code', 'state': state}),
+                content_type='application/json',
+            )
+
+        assert replay.status_code == 400
+        assert json.loads(replay.content)['detail'] == 'Invalid or expired OAuth state'
+        mock_post.assert_not_called()
 
 
 @pytest.mark.django_db
