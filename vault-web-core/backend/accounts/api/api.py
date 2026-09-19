@@ -43,6 +43,7 @@ from ..mfa_temp_tokens import (
     set_mfa_temp_cache_data,
 )
 from ..models import AccountDeletionAuditLog, CustomUser, MFASettings
+from ..origin_guard import reject_cross_site_request
 from ..schemas import (
     ErrorSchema,
     GoogleAuthSchema,
@@ -221,6 +222,7 @@ def register(request):
     throttle=login_throttle,
 )
 def login(request, response: HttpResponse, data: UserLoginSchema):
+    reject_cross_site_request(request)
     user = authenticate(request, username=data.email, password=data.password)
 
     if not user:
@@ -281,6 +283,7 @@ def mfa_login(request, response: HttpResponse, data: MFALoginRequest):
     - 失敗時は一時トークン単位で試行回数を加算し、上限に達したら破棄する。
     - 一時トークンやコード値はログへ出さない（漏洩防止）。
     """
+    reject_cross_site_request(request)
     cached_data = get_mfa_temp_cache_data(data.temp_token)
 
     # 未発行・期限切れ・破損データ（dict 以外）はすべて無効トークン扱いにする。
@@ -359,6 +362,7 @@ def refresh_token(
     - トークンの検証失敗（署名不正・期限切れ・blacklist 済み）は内部例外文字列を
       返さず、一律 ``Invalid refresh token`` に丸める（情報漏洩防止）。
     """
+    reject_cross_site_request(request)
     raw_refresh = _refresh_from_request(request, data)
     if not raw_refresh:
         raise HttpError(401, 'No refresh token')
@@ -409,6 +413,7 @@ def logout(request, response: HttpResponse, data: dict | None = Body(None)):
     - 認証は要求しない（access が既に失効していてもログアウトできるようにするため）。
     - 冪等: 無効・失効済みトークンでも 200 を返す（列挙を避け、二重ログアウトも許容）。
     """
+    reject_cross_site_request(request)
     raw_refresh = _refresh_from_request(request, data)
     if raw_refresh:
         blacklist_refresh_token(raw_refresh)
@@ -418,6 +423,7 @@ def logout(request, response: HttpResponse, data: dict | None = Body(None)):
 
 @router.post('/google', response={200: TokenSchema, 400: ErrorSchema, 403: ErrorSchema})
 def google_auth(request, response: HttpResponse, data: GoogleAuthSchema):
+    reject_cross_site_request(request)
     try:
         # Verify the Google ID token
         idinfo = id_token.verify_oauth2_token(
@@ -806,6 +812,7 @@ def google_callback(request, response: HttpResponse, data: GoogleCallbackSchema)
     認可コードを交換する前に、``/google/login`` で発行した state を検証・消費して
     ログイン CSRF を防ぐ。state 検証は try の外で行い、専用のエラーメッセージを返す。
     """
+    reject_cross_site_request(request)
     if not _consume_google_oauth_state(data.state):
         raise HttpError(400, 'Invalid or expired OAuth state')
 
