@@ -280,7 +280,7 @@ def sync_vault(request):
 # ---------------------------------------------------------------------------
 @router.get('/tree/', response={200: TreeSchema, 409: ErrorSchema})
 def get_tree(request):
-    """vault の ``.md`` を含むディレクトリツリーを返す。"""
+    """vault の ``.md`` / ``.csv`` を含むディレクトリツリーを返す。"""
     return Status(200, require_service(request).list_tree())
 
 
@@ -307,10 +307,13 @@ def find_backlinks(user, path: str, title: str) -> list[dict]:
 
     Obsidian の wikilink はノート名（frontmatter の title か、``.md`` を除いた
     ファイル名）で書かれるため、その両方を候補に照合する。検索範囲は ``user``
-    のノートに限る。
+    のノートに限る。wikilink の解決先は ``.md`` だけなので、``.csv`` には
+    backlink を返さない。
 
     :return: ``{'path': …, 'title': …}`` のリスト（自分自身は除く）。
     """
+    if not path.endswith('.md'):
+        return []
     filename = path.rsplit('/', 1)[-1]
     stem = filename[: -len('.md')] if filename.endswith('.md') else filename
     candidates = {name for name in (title, stem) if name}
@@ -350,11 +353,12 @@ def resolve_note(user, name: str) -> Note | None:
     """タイトル完全一致 → ファイル名一致の順で 1 件に絞る。
 
     同名が複数あるときは Obsidian と同じく最も浅いパスを選ぶ。大文字小文字は
-    区別しない。対象は ``user`` のノートだけ。
+    区別しない。対象は ``user`` の ``.md`` だけ（インデックスには ``.csv`` も
+    入るが、wikilink の解決先にはしない）。
 
     :return: 見つかった :class:`~vault.models.Note`。無ければ ``None``。
     """
-    owned = Note.objects.filter(user=user)
+    owned = Note.objects.filter(user=user, path__endswith='.md')
     by_title = list(owned.filter(title__iexact=name))
     if by_title:
         return min(by_title, key=lambda n: (n.path.count('/'), n.path))

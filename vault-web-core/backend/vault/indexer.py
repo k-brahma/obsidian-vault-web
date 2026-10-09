@@ -1,10 +1,15 @@
-"""Markdown を検索インデックス（``Note`` / ``NoteChunk``）へ取り込む処理。
+"""vault のノート（``.md``）と台帳（``.csv``）を検索インデックスへ取り込む処理。
 
-チャンク分割・wikilink 抽出・差分判定をここに置き、``VaultService``（git と
+取り込み先は ``Note`` / ``NoteChunk``。
+
+チャンク分割（Markdown は見出し単位、CSV はヘッダ付きの行のまとまり）・
+wikilink 抽出・差分判定をここに置き、``VaultService``（git と
 ファイル）と ``embeddings``（OpenAI）を組み合わせる。API と管理コマンドの
 どちらからも同じ関数を呼ぶ。
 """
 
+import csv
+import io
 import logging
 import re
 import time
@@ -14,7 +19,7 @@ from django.utils import timezone
 
 from .embeddings import embed_texts, embedding_enabled
 from .models import Note, NoteChunk, SyncState
-from .services import VaultBusyError, sweep_user_trash
+from .services import VaultBusyError, indexable_suffix, sweep_user_trash
 
 logger = logging.getLogger('vault')
 
@@ -95,6 +100,84 @@ def _split_long(content: str) -> list[str]:
     return [p for p in pieces if p.strip()]
 
 
+def chunk_csv(body: str) -> list[tuple[str | None, str]]:
+    """CSV 本文を「ヘッダ行 + 連続するデータ行」のチャンクへ分割する。
+
+    台帳類の CSV は 1 行が 1 件のレコードなので、見出し単位の
+    :func:`chunk_note` ではなく行のまとまりで切る。どのチャンクにも先頭の
+    ヘッダ行を付け、列名が分かる状態で検索・引用できるようにする。
+
+    - 1 チャンクはヘッダ込みで :data:`MAX_CHUNK_CHARS` 以内に収める。
+      ただし 1 行だけで上限を超える場合も行の途中では切らず、その行単独
+      （+ ヘッダ）で 1 チャンクにする。
+    - ``heading`` は ``rows 2-15`` / ``row 7`` の形で、ヘッダを 1 行目とした
+      1 始まりのレコード番号を持たせる（引用で行範囲を示すため）。セル内改行が
+      あるとファイル上の行番号とはずれる。
+    - 空行は捨てる（番号は数える）。
+    - ``csv`` モジュールで解析できない場合は、改行区切りの単純な分割に落とす。
+
+    :param body: CSV の全文。
+    :return: ``(heading, content)`` のリスト。ヘッダだけの CSV は 1 チャンク。
+    """
+    if not body or not body.strip():
+        return []
+
+    try:
+        records = list(csv.reader(io.StringIO(body)))
+        lines = [_csv_line(row) if row else '' for row in records]
+    except csv.Error:
+        lines = body.splitlines()
+
+    numbered = [(number, line) for number, line in enumerate(lines, start=1) if line.strip()]
+    if not numbered:
+        return []
+
+    header_number, header = numbered[0]
+    data_rows = numbered[1:]
+    if not data_rows:
+        return [(_row_label(header_number, header_number), header)]
+
+    groups: list[list[tuple[int, str]]] = []
+    current: list[tuple[int, str]] = []
+    current_len = len(header)
+
+    for number, line in data_rows:
+        if current and current_len + 1 + len(line) > MAX_CHUNK_CHARS:
+            groups.append(current)
+            current = []
+            current_len = len(header)
+        current.append((number, line))
+        current_len += 1 + len(line)
+    if current:
+        groups.append(current)
+
+    return [
+        (
+            _row_label(group[0][0], group[-1][0]),
+            '\n'.join([header, *(line for _, line in group)]),
+        )
+        for group in groups
+    ]
+
+
+def _csv_line(row: list[str]) -> str:
+    """1 レコードを CSV テキスト 1 件（末尾改行なし）へ書き戻す。"""
+    buffer = io.StringIO()
+    csv.writer(buffer, lineterminator='\n').writerow(row)
+    return buffer.getvalue().rstrip('\n')
+
+
+def _row_label(first: int, last: int) -> str:
+    return f'row {first}' if first == last else f'rows {first}-{last}'
+
+
+def chunk_for_path(path: str, body: str) -> list[tuple[str | None, str]]:
+    """パスの拡張子に応じて :func:`chunk_csv` か :func:`chunk_note` を選ぶ。"""
+    if indexable_suffix(path) == '.csv':
+        return chunk_csv(body)
+    return chunk_note(body)
+
+
 def extract_wikilinks(body: str) -> list[str]:
     """``[[…]]`` のリンク先ノート名を出現順・重複なしで取り出す。
 
@@ -124,7 +207,11 @@ def extract_wikilinks(body: str) -> list[str]:
 
 @transaction.atomic
 def _upsert_note(user, path: str, data: dict) -> Note:
-    """ノート本体とチャンクを作り直す（embedding は後段でまとめて入れる）。"""
+    """ノート本体とチャンクを作り直す（embedding は後段でまとめて入れる）。
+
+    CSV は wikilink を持たない扱いにし、チャンク分割は拡張子で切り替える。
+    """
+    is_csv = indexable_suffix(path) == '.csv'
     note, _ = Note.objects.update_or_create(
         user=user,
         path=path,
@@ -135,14 +222,14 @@ def _upsert_note(user, path: str, data: dict) -> Note:
             'content_hash': data['content_hash'],
             'size': data['size'],
             'modified_at': data['modified_at'],
-            'wikilinks': extract_wikilinks(data['body']),
+            'wikilinks': [] if is_csv else extract_wikilinks(data['body']),
         },
     )
     note.chunks.all().delete()
     NoteChunk.objects.bulk_create(
         [
             NoteChunk(note=note, ordinal=ordinal, heading=heading, content=content)
-            for ordinal, (heading, content) in enumerate(chunk_note(data['body']))
+            for ordinal, (heading, content) in enumerate(chunk_for_path(path, data['body']))
         ]
     )
     return note
@@ -305,7 +392,7 @@ def sync_and_index(service, *, embed: bool = True) -> dict:
             result = full_reindex(service, embed=embed)
             changed_count = result['indexed'] + result['skipped']
         else:
-            changed, removed = service.changed_md_paths(before, pull_result['after'])
+            changed, removed = service.changed_note_paths(before, pull_result['after'])
             result = incremental_reindex(service, changed, removed, embed=embed)
             changed_count = len(changed) + len(removed)
 
@@ -331,6 +418,8 @@ def sync_and_index(service, *, embed: bool = True) -> dict:
 
 __all__ = [
     'VaultBusyError',
+    'chunk_csv',
+    'chunk_for_path',
     'chunk_note',
     'extract_wikilinks',
     'full_reindex',

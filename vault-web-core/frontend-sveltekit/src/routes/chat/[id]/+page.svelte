@@ -8,6 +8,7 @@
   import MarkdownContent from '$lib/components/common/MarkdownContent.svelte'
   import VaultNotConfigured from '$lib/components/vault/VaultNotConfigured.svelte'
   import { getVaultError, isVaultNotConfigured, vaultService } from '$lib/services/vaultService.js'
+  import { applyToolEvent, finishActivity, toolIcon } from '$lib/utils/chatStream.js'
   import { convertWikilinks } from '$lib/utils/wikilink.js'
 
   let thread = $state(/** @type {any} */ (null))
@@ -133,6 +134,8 @@
     const assistantId = assistant.id
     let assistantContent = ''
     let assistantSources = []
+    // AI が呼んだツールの手順（backend は保存しないので、この場で表示するだけ）
+    let assistantActivity = []
     const updateAssistant = (changes) => {
       currentThread.messages = currentThread.messages.map((item) =>
         item.id === assistantId ? { ...item, ...changes } : item
@@ -145,6 +148,11 @@
         onSources: (sources) => {
           assistantSources = sources
           updateAssistant({ sources: assistantSources })
+        },
+        onTool: (tool) => {
+          assistantActivity = applyToolEvent(assistantActivity, tool)
+          updateAssistant({ activity: assistantActivity })
+          void scrollToBottom()
         },
         onDelta: (delta) => {
           assistantContent += delta
@@ -168,7 +176,12 @@
         error = ''
       } else if (!error) error = getVaultError(reason, '回答を取得できませんでした。')
     } finally {
-      updateAssistant({ streaming: false, content: assistantContent, sources: assistantSources })
+      updateAssistant({
+        streaming: false,
+        content: assistantContent,
+        sources: assistantSources,
+        activity: finishActivity(assistantActivity),
+      })
       streaming = false
     }
   }
@@ -194,6 +207,18 @@
     else error = getVaultError(reason, fallback)
   }
 </script>
+
+{#snippet activityLines(activity)}
+  {#each activity as step, index (index)}<li class:pending={step.status === 'start'}>
+      <span aria-hidden="true">{toolIcon(step.name)}</span>
+      <span class="label"
+        >{step.label}{step.detail ? ` — ${step.detail}` : ''}{#if step.status === 'start'}<span
+            class="spinner"
+            aria-label="実行中">…</span
+          >{:else if step.status === 'incomplete'}<span class="note">（中断）</span>{/if}</span
+      >
+    </li>{/each}
+{/snippet}
 
 <svelte:head><title>{thread?.title || 'AI相談'} | VaultWeb</title></svelte:head>
 <main class="conversation-page">
@@ -235,6 +260,15 @@
               />{#if item.streaming && !item.content}<span class="typing">考えています…</span
                 >{/if}{:else}<p>{item.content}</p>{/if}
           </div>
+          {#if item.role === 'assistant' && item.activity?.length}{#if item.streaming}<ul
+                class="activity"
+                aria-label="調べている手順"
+              >
+                {@render activityLines(item.activity)}
+              </ul>{:else}<details class="activity-summary">
+                <summary>調べた手順（{item.activity.length}件）</summary>
+                <ul class="activity">{@render activityLines(item.activity)}</ul>
+              </details>{/if}{/if}
           {#if speechEnabled && speechId(item) !== null}{@const id = speechId(item)}
             <div class="speech">
               <button
@@ -413,6 +447,50 @@
     background: #eef2ff;
     color: #4338ca;
     text-decoration: none;
+  }
+  .activity {
+    list-style: none;
+    margin: 0;
+    padding: 0.45rem 0.25rem 0;
+    color: #6b7280;
+    font-size: 0.73rem;
+  }
+  .activity li {
+    display: flex;
+    gap: 0.35rem;
+    align-items: baseline;
+    padding: 0.1rem 0;
+  }
+  .activity .label {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .activity li.pending {
+    color: #4b5563;
+  }
+  .activity .spinner {
+    display: inline-block;
+    margin-left: 0.2rem;
+    animation: activity-blink 1s ease-in-out infinite;
+  }
+  .activity .note {
+    color: #9ca3af;
+  }
+  @keyframes activity-blink {
+    50% {
+      opacity: 0.3;
+    }
+  }
+  .activity-summary {
+    padding: 0.45rem 0.25rem 0;
+    font-size: 0.73rem;
+  }
+  .activity-summary summary {
+    color: #6b7280;
+    cursor: pointer;
+  }
+  .activity-summary .activity {
+    padding-top: 0.25rem;
   }
   .typing,
   .loading {

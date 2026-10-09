@@ -1,9 +1,12 @@
 <script>
   import MarkdownContent from '$lib/components/common/MarkdownContent.svelte'
+  import CsvTable from '$lib/components/vault/CsvTable.svelte'
+  import { isCsvPath } from '$lib/utils/csv.js'
   import { convertWikilinks } from '$lib/utils/wikilink.js'
 
   let { note, onclose = () => {} } = $props()
-  const renderedBody = $derived(convertWikilinks(note?.body || ''))
+  const isCsv = $derived(isCsvPath(note?.path))
+  const renderedBody = $derived(isCsv ? '' : convertWikilinks(note?.body || ''))
 </script>
 
 {#if note}
@@ -20,7 +23,11 @@
         <button type="button" onclick={() => onclose()}>閉じる</button>
       </div>
     </header>
-    <MarkdownContent content={renderedBody} variant="document" />
+    {#if isCsv}
+      <CsvTable text={note.body ?? note.content ?? ''} />
+    {:else}
+      <MarkdownContent content={renderedBody} variant="document" />
+    {/if}
   </article>
 {/if}
 

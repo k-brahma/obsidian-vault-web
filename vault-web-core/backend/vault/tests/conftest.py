@@ -35,7 +35,14 @@ SEED_NOTES = {
     '10_Daily/2020-01-01.md': '# 2020-01-01\n\n日次メモ。alpha と beta の両方を含む。\n',
     # 除外ディレクトリ配下（インデックスにもツリーにも出てはいけない）
     'scripts/tool.md': '# ツール\n\n除外対象。\n',
-    # 非 Markdown（対象外）
+    # CSV の台帳（インデックス対象。frontmatter は持たない）
+    '40_Knowledge/ledger.csv': (
+        'id,item,status\n'
+        '1,sample-item-one,open\n'
+        '2,zetacell-item,closed\n'
+        '3,sample-item-three,open\n'
+    ),
+    # 非 Markdown・非 CSV（対象外）
     '40_Knowledge/data.txt': 'not markdown\n',
 }
 

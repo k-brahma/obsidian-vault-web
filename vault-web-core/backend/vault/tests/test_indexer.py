@@ -7,6 +7,8 @@ import pytest
 
 from vault import indexer
 from vault.indexer import (
+    chunk_csv,
+    chunk_for_path,
     chunk_note,
     extract_wikilinks,
     full_reindex,
@@ -75,6 +77,97 @@ class TestIndexerChunkNote:
     def test_empty_body_returns_no_chunks(self):
         """空の本文はチャンクを作らないことを確認する。"""
         assert chunk_note('') == []
+
+
+class TestIndexerChunkCsv:
+    def test_small_csv_is_one_chunk_with_row_range(self):
+        """小さい CSV はヘッダ込みの 1 チャンクになり、heading が行範囲になることを確認する。"""
+        body = 'id,item\n1,first\n2,second\n'
+
+        assert chunk_csv(body) == [('rows 2-3', 'id,item\n1,first\n2,second')]
+
+    def test_every_chunk_starts_with_header_and_respects_size(self):
+        """行が多い CSV は分割され、全チャンクがヘッダで始まり上限以内に収まることを確認する。"""
+        header = 'id,item,status'
+        rows = [f'{n},{"x" * 90},open' for n in range(1, 101)]
+        body = '\n'.join([header, *rows]) + '\n'
+
+        chunks = chunk_csv(body)
+
+        assert len(chunks) > 1
+        assert all(content.startswith(header + '\n') for _, content in chunks)
+        assert all(len(content) <= indexer.MAX_CHUNK_CHARS for _, content in chunks)
+        data_lines = [line for _, content in chunks for line in content.split('\n')[1:]]
+        assert data_lines == rows
+
+    def test_headings_cover_consecutive_row_ranges(self):
+        """heading がヘッダを 1 行目とした、途切れず重ならない行範囲になることを確認する。"""
+        rows = [f'{n},{"y" * 300}' for n in range(1, 21)]
+        body = '\n'.join(['id,text', *rows])
+
+        headings = [heading for heading, _ in chunk_csv(body)]
+        ranges = [
+            tuple(int(n) for n in heading.split(' ', 1)[1].split('-')) for heading in headings
+        ]
+
+        assert ranges[0][0] == 2
+        assert ranges[-1][-1] == 21
+        assert [r[0] for r in ranges[1:]] == [r[-1] + 1 for r in ranges[:-1]]
+
+    def test_over_long_row_becomes_its_own_chunk(self):
+        """上限を超える 1 行は途中で切らず、単独（+ ヘッダ）のチャンクになることを確認する。"""
+        long_row = '2,' + 'z' * (indexer.MAX_CHUNK_CHARS + 100)
+        body = f'id,text\n1,short\n{long_row}\n3,short\n'
+
+        chunks = chunk_csv(body)
+
+        assert chunks == [
+            ('row 2', 'id,text\n1,short'),
+            ('row 3', f'id,text\n{long_row}'),
+            ('row 4', 'id,text\n3,short'),
+        ]
+
+    def test_quoted_cells_with_commas_and_newlines_survive(self):
+        """カンマや改行を含む引用セルが 1 レコードとして保たれることを確認する。"""
+        body = 'id,note\n1,"a, b"\n2,"line1\nline2"\n'
+
+        chunks = chunk_csv(body)
+
+        assert chunks == [('rows 2-3', 'id,note\n1,"a, b"\n2,"line1\nline2"')]
+
+    def test_blank_lines_are_skipped_but_counted(self):
+        """空行は捨てるが、行番号は数えることを確認する。"""
+        body = 'id,item\n\n1,first\n'
+
+        assert chunk_csv(body) == [('row 3', 'id,item\n1,first')]
+
+    def test_header_only_csv_is_one_chunk(self):
+        """ヘッダだけの CSV はヘッダ 1 行のチャンクになることを確認する。"""
+        assert chunk_csv('id,item\n') == [('row 1', 'id,item')]
+
+    def test_empty_body_returns_no_chunks(self):
+        """空・空白だけの CSV はチャンクを作らないことを確認する。"""
+        assert chunk_csv('') == []
+        assert chunk_csv('\n\n') == []
+
+    def test_falls_back_to_lines_when_csv_parsing_fails(self, monkeypatch):
+        """csv の解析で例外が出たら改行区切りに落とすことを確認する。"""
+
+        def _broken_reader(*args, **kwargs):
+            raise indexer.csv.Error('broken')
+
+        monkeypatch.setattr(indexer.csv, 'reader', _broken_reader)
+
+        assert chunk_csv('id,item\n1,"first\n') == [('row 2', 'id,item\n1,"first')]
+
+
+class TestIndexerChunkForPath:
+    def test_dispatches_on_suffix(self):
+        """`.csv` は行単位、`.md` は見出し単位で分割されることを確認する。"""
+        body = '# id\nvalue\n'
+
+        assert chunk_for_path('a/ledger.csv', body) == [('row 2', '# id\nvalue')]
+        assert chunk_for_path('a/note.md', body) == [('# id', 'value')]
 
 
 class TestIndexerExtractWikilinks:
@@ -149,6 +242,25 @@ class TestIndexerIndexPaths:
         assert result['embedded_chunks'] == 3
         assert NoteChunk.objects.filter(embedding__isnull=True).count() == 0
 
+    def test_indexes_csv_by_rows_without_wikilinks(self, service):
+        """CSV をヘッダ付きの行チャンクで取り込み、wikilink は持たないことを確認する。"""
+        csv_path = service.clone_dir / '40_Knowledge' / 'links.csv'
+        csv_path.write_text('id,ref\n1,[[別のノート]]\n', encoding='utf-8')
+
+        result = index_paths(
+            service, ['40_Knowledge/ledger.csv', '40_Knowledge/links.csv'], embed=False
+        )
+
+        ledger = Note.objects.get(path='40_Knowledge/ledger.csv')
+        links = Note.objects.get(path='40_Knowledge/links.csv')
+        chunks = list(ledger.chunks.order_by('ordinal'))
+        assert result['indexed'] == 2
+        assert ledger.title == 'ledger'
+        assert ledger.frontmatter == {}
+        assert [chunk.heading for chunk in chunks] == ['rows 2-4']
+        assert chunks[0].content.startswith('id,item,status\n')
+        assert links.wikilinks == []
+
     def test_leaves_embedding_null_without_api_key(self, service):
         """OPENAI_API_KEY が空なら embedding は None のままであることを確認する。"""
         index_paths(service, ['40_Knowledge/sample.md'], embed=True)
@@ -163,7 +275,9 @@ class TestIndexerFullReindex:
 
         paths = set(Note.objects.values_list('path', flat=True))
         assert '40_Knowledge/sample.md' in paths
+        assert '40_Knowledge/ledger.csv' in paths
         assert 'scripts/tool.md' not in paths
+        assert '40_Knowledge/data.txt' not in paths
 
     def test_removes_notes_missing_from_the_vault(self, service):
         """vault に無いノートをインデックスから消すことを確認する。"""

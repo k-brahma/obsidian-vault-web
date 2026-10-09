@@ -1,4 +1,5 @@
 import api, { apiFetch } from '$lib/api.js'
+import { dedupeSources, parseSseBlock } from '$lib/utils/chatStream.js'
 
 const base = '/vault'
 const noop = /** @type {(value: any) => void} */ (() => {})
@@ -116,7 +117,7 @@ export const vaultService = {
   async streamMessage(
     threadId,
     message,
-    { onSources = noop, onDelta = noop, onDone = noop, onError = noop } = {}
+    { onSources = noop, onTool = noop, onDelta = noop, onDone = noop, onError = noop } = {}
   ) {
     try {
       const response = await apiFetch(`${base}/chat/threads/${threadId}/messages/`, {
@@ -147,15 +148,11 @@ export const vaultService = {
       let streamEnded = false
 
       const consume = (block) => {
-        const data = block
-          .split('\n')
-          .filter((line) => line.startsWith('data:'))
-          .map((line) => line.slice(5).trimStart())
-          .join('\n')
-        if (!data) return
-
-        const event = JSON.parse(data)
-        if (event.sources) onSources(event.sources)
+        const event = parseSseBlock(block)
+        if (!event) return
+        // sources は検索のたびに複数回届きうる。最新の一覧で置き換える
+        if (event.sources) onSources(dedupeSources(event.sources))
+        if (event.tool) onTool(event.tool)
         if (event.delta) onDelta(event.delta)
         if (event.done) {
           streamEnded = true

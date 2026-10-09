@@ -100,6 +100,28 @@ CONNECTION_TIMEOUT = 'timeout'
 CONNECTION_ERROR = 'error'
 
 
+#: インデックス・読み出しの対象にする拡張子。``.md`` はノート、``.csv`` は
+#: 台帳類（応募記録・候補一覧など）で、AI コンシェルジュが行を引けるように含める。
+#: 判定は大文字小文字を区別する（``.md`` の従来挙動に合わせる）。
+INDEXABLE_SUFFIXES = ('.md', '.csv')
+
+
+def indexable_suffix(path: str) -> str | None:
+    """パスがインデックス対象の拡張子で終わっていればその拡張子を返す。
+
+    拡張子の判定をここに集約し、パス検証・列挙・差分判定・タイトル生成が
+    同じ規則を使うようにする。除外ディレクトリやドットファイルの判定は
+    行わない（それは :class:`VaultService` 側の責務）。
+
+    :param path: 相対パスまたはファイル名。
+    :return: ``'.md'`` / ``'.csv'``、対象外なら ``None``。
+    """
+    for suffix in INDEXABLE_SUFFIXES:
+        if path.endswith(suffix) and len(path) > len(suffix):
+            return suffix
+    return None
+
+
 def decode_note_bytes(data: bytes) -> str:
     """ノートのバイト列をテキストにする。
 
@@ -869,10 +891,12 @@ class VaultService:
             return False
         return True
 
-    def changed_md_paths(
+    def changed_note_paths(
         self, before: str | None, after: str | None
     ) -> tuple[list[str], list[str]]:
-        """2 つの commit 間で変更・削除された ``.md`` の相対パスを返す。
+        """2 つの commit 間で変更・削除されたインデックス対象の相対パスを返す。
+
+        対象は :data:`INDEXABLE_SUFFIXES`（``.md`` / ``.csv``）で、除外ディレクトリは外す。
 
         :return: ``(changed_or_added, removed)``。``before`` が無い（初回）場合は
             差分が取れないので呼び出し側でフルインデックスに切り替えること。
@@ -881,7 +905,7 @@ class VaultService:
             return [], []
 
         # -z なしだと非 ASCII のパスが "30_Areas/\343\202..." と引用・エスケープされ、
-        # 日本語名のノートが .md 判定に落ちて黙って索引から漏れる
+        # 日本語名のノートが拡張子判定に落ちて黙って索引から漏れる
         result = self._run_git(['diff', '--name-status', '-z', before, after], check=False)
         if result.returncode != 0:
             return [], []
@@ -928,16 +952,17 @@ class VaultService:
         return any(part.startswith('.') for part in parts)
 
     def _is_indexable(self, path: str) -> bool:
-        """インデックス対象の ``.md`` パスか（例外を投げずに判定する軽量版）。"""
-        if not path.endswith('.md'):
+        """インデックス対象（``.md`` / ``.csv``）のパスか（例外を投げずに判定する軽量版）。"""
+        if indexable_suffix(path) is None:
             return False
         return not self._is_excluded_dir(path.split('/'))
 
     def validate_path(self, path: str) -> Path:
         """API から渡された相対パスを検証し、絶対パスに解決する。
 
-        vault の外へ出る読み出し（path traversal）と、除外領域・非 Markdown への
-        アクセスをここで止める。すべての読み出し経路はこの関数を通すこと。
+        vault の外へ出る読み出し（path traversal）と、除外領域・対象外の拡張子
+        （:data:`INDEXABLE_SUFFIXES` 以外）へのアクセスをここで止める。
+        すべての読み出し経路はこの関数を通すこと。
 
         :param path: vault ルートからの相対パス（区切りは ``/``）。
         :return: clone 配下に収まることを確認済みの絶対パス。
@@ -951,8 +976,8 @@ class VaultService:
             raise VaultPathError('backslash is not allowed in path')
         if raw.startswith('/') or (len(raw) > 1 and raw[1] == ':'):
             raise VaultPathError('absolute path is not allowed')
-        if not raw.endswith('.md'):
-            raise VaultPathError('only .md files are accessible')
+        if indexable_suffix(raw) is None:
+            raise VaultPathError('only .md / .csv files are accessible')
 
         parts = [p for p in raw.split('/') if p != '']
         if not parts:
@@ -978,7 +1003,7 @@ class VaultService:
         return candidate
 
     def iter_note_paths(self):
-        """インデックス対象の ``.md`` を相対パスの文字列で列挙する。"""
+        """インデックス対象（``.md`` / ``.csv``）を相対パスの文字列で列挙する。"""
         root = self.clone_dir
         if not root.exists():
             return
@@ -997,7 +1022,7 @@ class VaultService:
             dirnames.sort()
 
             for filename in sorted(filenames):
-                if not filename.endswith('.md') or filename.startswith('.'):
+                if indexable_suffix(filename) is None or filename.startswith('.'):
                     continue
                 full = Path(dirpath, filename)
                 if full.is_symlink():
@@ -1023,7 +1048,9 @@ class VaultService:
 
         frontmatter の YAML が壊れていても例外にせず ``frontmatter={}`` として
         全文を ``body`` にする（1 ファイルの破損で一覧やインデックスが止まらない
-        ようにするため）。
+        ようにするため）。``.csv`` は frontmatter を持たないので解析せず、
+        ``frontmatter={}``・``body`` に全文・タイトルはファイル名（拡張子抜き）
+        とする。
 
         :raises VaultPathError: パスが安全規則に反する場合。
         :raises FileNotFoundError: ファイルが存在しない場合。
@@ -1033,14 +1060,18 @@ class VaultService:
             raise FileNotFoundError(path)
 
         content = decode_note_bytes(full.read_bytes())
-        try:
-            post = frontmatter.loads(content)
-            meta = dict(post.metadata) if isinstance(post.metadata, dict) else {}
-            body = post.content
-        except Exception:
-            logger.warning('failed to parse frontmatter (path=%s)', path)
+        if indexable_suffix(path) == '.csv':
             meta = {}
             body = content
+        else:
+            try:
+                post = frontmatter.loads(content)
+                meta = dict(post.metadata) if isinstance(post.metadata, dict) else {}
+                body = post.content
+            except Exception:
+                logger.warning('failed to parse frontmatter (path=%s)', path)
+                meta = {}
+                body = content
 
         stat = full.stat()
         return {
@@ -1076,12 +1107,14 @@ class VaultService:
             return {}
 
     def note_title(self, path: str, meta: dict | None = None) -> str:
-        """frontmatter の ``title``、無ければファイル名（``.md`` 抜き）を返す。"""
+        """frontmatter の ``title``、無ければファイル名（拡張子抜き）を返す。"""
         if meta:
             title = meta.get('title')
             if isinstance(title, str) and title.strip():
                 return title.strip()[:500]
-        return path.rsplit('/', 1)[-1][: -len('.md')]
+        filename = path.rsplit('/', 1)[-1]
+        suffix = indexable_suffix(filename)
+        return filename[: -len(suffix)] if suffix else filename
 
     def modified_at(self, path: str, fallback_mtime: float | None = None) -> datetime | None:
         """ノートの更新日時を返す（git の最終 commit 日時、無理なら mtime）。"""
@@ -1100,8 +1133,8 @@ class VaultService:
     def list_tree(self) -> dict:
         """API_CONTRACT §2 の形のディレクトリツリーを返す。
 
-        ``.md`` を 1 つも含まないディレクトリは出さない。``children`` は
-        ディレクトリ（名前順）→ ファイル（名前順）の順に並べる。
+        インデックス対象（``.md`` / ``.csv``）を 1 つも含まないディレクトリは出さない。
+        ``children`` はディレクトリ（名前順）→ ファイル（名前順）の順に並べる。
         """
         note_paths = list(self.iter_note_paths())
         note_meta = {n.path: n for n in self._index_lookup(note_paths)}
@@ -1137,7 +1170,8 @@ class VaultService:
                     stat = full.stat()
                 except OSError:
                     continue
-                title = self.note_title(path, self._peek_frontmatter(full))
+                meta = self._peek_frontmatter(full) if indexable_suffix(path) == '.md' else {}
+                title = self.note_title(path, meta)
                 size = stat.st_size
                 modified_at = datetime.fromtimestamp(stat.st_mtime, tz=dt_timezone.utc)
 

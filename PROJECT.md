@@ -250,7 +250,7 @@ vault-web/
 ### パスの安全規則（`VaultService` で必ず検査する）
 
 - 相対パスのみ。`..`、絶対パス、`\`、symlink を拒否
-- `.md` のみ読み書き。`.git/`、ドット始まりディレクトリ、`VaultConfig.index_exclude_dirs` は対象外
+- 読み出し・インデックスは `.md` と `.csv` のみ（書き込みは `.md` の新規追加だけ）。`.git/`、ドット始まりディレクトリ、`VaultConfig.index_exclude_dirs` は対象外
 - 書き込みは `VaultConfig.inbox_dir`（既定 `00_Inbox`）配下の**新規ファイルのみ**。既存ファイルの上書き・削除はしない
 - 設定値そのものも検証する（`vault/validators.py`）。`repo_url` は `VAULT_ALLOWED_GIT_HOSTS` のホストへの SSH（ユーザーは `git`、IP・ポート指定不可）のみ、`branch` は `git check-ref-format --branch` に通る名前のみ、`inbox_dir` はパスの安全規則に従う相対パスのみ
 - Inbox への書き込みは、途中のディレクトリが symlink でないことを 1 段ずつ確認し、`O_CREAT|O_EXCL|O_NOFOLLOW` で作る（リポジトリ側に仕込まれた symlink で他テナントの領域へ書けないようにする）
@@ -262,7 +262,7 @@ vault-web/
 
 ### 同期とインデックス
 
-- `POST /api/vault/sync/`: `git fetch` → `pull --ff-only` → `content_hash` が変わった `.md` だけ再チャンク・再 embedding。消えたファイルは `Note` を削除。同時実行は 1 本（ロック）
+- `POST /api/vault/sync/`: `git fetch` → `pull --ff-only` → `content_hash` が変わった `.md` / `.csv` だけ再チャンク・再 embedding。消えたファイルは `Note` を削除。同時実行は 1 本（ロック）
 - 初回のフルインデックスは管理コマンド `python manage.py reindex_vault --user <email>`（`--no-embed` で embedding をスキップ）
 - embedding は OpenAI `text-embedding-3-small`。`OPENAI_API_KEY` が空なら embedding を作らず、検索はキーワードのみで動く
 - 検索はキーワード（本文・タイトルの AND 部分一致）と意味検索（cosine）を RRF で融合

@@ -1,5 +1,6 @@
 <script>
   import { onMount } from 'svelte'
+  import { isCsvPath } from '$lib/utils/csv.js'
 
   let { root, selectedPath = '', onselect = () => {} } = $props()
   let openPaths = $state(new Set())
@@ -12,6 +13,9 @@
       openPaths = new Set()
     }
   })
+
+  /** CSV は表として開くので別のアイコンにする */
+  const fileIcon = (/** @type {string} */ name) => (isCsvPath(name) ? '📊' : '📄')
 
   function toggle(path) {
     const next = new Set(openPaths)
@@ -45,8 +49,8 @@
             type="button"
             onclick={() => onselect(node.path)}
           >
-            <span aria-hidden="true">📄</span><span
-              >{node.title || node.name.replace(/\.md$/, '')}</span
+            <span aria-hidden="true">{fileIcon(node.name)}</span><span
+              >{node.title || node.name.replace(/\.md$/i, '')}</span
             >
           </button>
         {/if}

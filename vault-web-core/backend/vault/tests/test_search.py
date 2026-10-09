@@ -7,6 +7,7 @@ import pytest
 from django.conf import settings
 
 from vault import search as search_module
+from vault.indexer import chunk_csv
 from vault.models import Note, NoteChunk
 from vault.search import build_snippet, hybrid_search, keyword_search, split_terms
 
@@ -113,6 +114,26 @@ class TestSearchKeywordSearch:
         alpha_hits = [r for r in results if r['chunk'].note.path == '40_Knowledge/alpha.md']
         assert len(alpha_hits) == 1
         assert alpha_hits[0]['chunk'].ordinal == 0
+
+    def test_matches_csv_cell_value(self, indexed_notes, indexing_service, user):
+        """CSV のチャンクもセルの値で拾え、該当する行範囲のチャンクが返ることを確認する。"""
+        rows = [f'{n},item-{n},{"pad" * 40}' for n in range(1, 41)]
+        rows[29] = '30,uniquecellvalue,closed'
+        ledger = Note.objects.create(
+            user=user, path='30_Areas/ledger.csv', title='ledger', content_hash='h4'
+        )
+        chunks = chunk_csv('\n'.join(['id,item,memo', *rows]))
+        for ordinal, (heading, content) in enumerate(chunks):
+            NoteChunk.objects.create(note=ledger, ordinal=ordinal, heading=heading, content=content)
+
+        results = keyword_search(user, 'uniquecellvalue')
+
+        assert len(chunks) > 1
+        assert [r['chunk'].note.path for r in results] == ['30_Areas/ledger.csv']
+        hit = results[0]['chunk']
+        assert hit.content.startswith('id,item,memo\n')
+        numbers = [int(n) for n in hit.heading.split(' ', 1)[1].split('-')]
+        assert numbers[0] <= 31 <= numbers[-1]
 
     def test_empty_query_returns_nothing(self, indexed_notes, indexing_service, user):
         """空クエリでは検索しないことを確認する。"""

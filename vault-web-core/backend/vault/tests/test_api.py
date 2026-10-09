@@ -181,6 +181,16 @@ class TestVaultApiGetTree:
 
         assert 'scripts' not in {c['name'] for c in root['children']}
 
+    def test_includes_csv_files(self, client, auth_headers, indexed_vault):
+        """`.csv` がファイルノードとしてツリーに出ることを確認する。"""
+        root = client.get('/api/vault/tree/', **auth_headers).json()['root']
+        knowledge = next(c for c in root['children'] if c['name'] == '40_Knowledge')
+        ledger = next(c for c in knowledge['children'] if c['name'] == 'ledger.csv')
+
+        assert ledger['type'] == 'file'
+        assert ledger['path'] == '40_Knowledge/ledger.csv'
+        assert ledger['title'] == 'ledger'
+
 
 class TestVaultApiGetNote:
     def test_returns_content_frontmatter_and_body(self, client, auth_headers, indexed_vault):
@@ -213,8 +223,23 @@ class TestVaultApiGetNote:
 
         assert data['backlinks'] == []
 
+    def test_returns_csv_as_raw_body(self, client, auth_headers, indexed_vault):
+        """CSV は body に生の CSV、frontmatter は空で返すことを確認する。"""
+        response = client.get(
+            '/api/vault/notes/', {'path': '40_Knowledge/ledger.csv'}, **auth_headers
+        )
+
+        data = response.json()
+        assert response.status_code == 200
+        assert data['title'] == 'ledger'
+        assert data['frontmatter'] == {}
+        assert data['body'] == data['content']
+        assert data['body'].splitlines()[0] == 'id,item,status'
+        assert data['backlinks'] == []
+
     @pytest.mark.parametrize(
-        'bad_path', ['../secret.md', '/etc/passwd.md', 'scripts/tool.md', 'notes/file.txt']
+        'bad_path',
+        ['../secret.md', '/etc/passwd.md', 'scripts/tool.md', 'notes/file.txt', '../secret.csv'],
     )
     def test_returns_400_for_unsafe_path(self, client, auth_headers, indexed_vault, bad_path):
         """安全規則に反するパスは 400 になることを確認する。"""
@@ -271,6 +296,12 @@ class TestVaultApiResolveWikilink:
 
         assert response.status_code == 404
 
+    def test_does_not_resolve_to_csv(self, client, auth_headers, indexed_vault):
+        """wikilink の解決先は `.md` だけで、同名の `.csv` には解決しないことを確認する。"""
+        response = client.get('/api/vault/resolve/', {'name': 'ledger'}, **auth_headers)
+
+        assert response.status_code == 404
+
 
 class TestVaultApiSearchNotes:
     def test_returns_matching_notes(self, client, auth_headers, indexed_vault):
@@ -311,6 +342,15 @@ class TestVaultApiSearchNotes:
             '10_Daily/2020-01-01.md',
             '40_Knowledge/sample.md',
         }
+
+    def test_hits_csv_cell_with_row_range_heading(self, client, auth_headers, indexed_vault):
+        """CSV のセルの値で検索でき、heading に行範囲が入ることを確認する。"""
+        data = client.get('/api/vault/search/', {'q': 'zetacell'}, **auth_headers).json()
+
+        assert [(r['path'], r['heading']) for r in data['results']] == [
+            ('40_Knowledge/ledger.csv', 'rows 2-4')
+        ]
+        assert 'zetacell' in data['results'][0]['snippet']
 
     def test_empty_query_returns_400(self, client, auth_headers, indexed_vault):
         """空のクエリは 400 になることを確認する。"""
@@ -1132,6 +1172,14 @@ class TestVaultApiFindBacklinks:
         )
 
         assert vault_api.find_backlinks(user, 'self.md', 'Self') == []
+
+    def test_returns_empty_for_csv(self, user, db):
+        """`.csv` には同名の wikilink があっても backlinks を返さないことを確認する。"""
+        Note.objects.create(
+            user=user, path='a.md', title='A', content_hash='1', wikilinks=['ledger']
+        )
+
+        assert vault_api.find_backlinks(user, 'data/ledger.csv', 'ledger') == []
 
 
 class TestVaultApiResolveNote:

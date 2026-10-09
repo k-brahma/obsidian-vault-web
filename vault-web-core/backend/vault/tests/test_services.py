@@ -23,6 +23,7 @@ from vault.services import (
     decode_note_bytes,
     generate_deploy_key,
     get_vault_service,
+    indexable_suffix,
     reset_data,
     ssh_fingerprint,
 )
@@ -57,7 +58,9 @@ class TestVaultServiceValidatePath:
             '40_Knowledge\\sample.md',
             '40_Knowledge/sample.txt',
             '40_Knowledge/data.txt',
+            '40_Knowledge/ledger.csv.txt',
             '.obsidian/config.md',
+            'scripts/ledger.csv',
             '.git/config.md',
             'scripts/tool.md',
             'templates/base.md',
@@ -76,6 +79,18 @@ class TestVaultServiceValidatePath:
 
         assert resolved.is_file()
         assert str(resolved).startswith(str(service.clone_dir))
+
+    def test_accepts_csv_path(self, service):
+        """`.csv` も読み出し対象として clone 配下に解決されることを確認する。"""
+        resolved = service.validate_path('40_Knowledge/ledger.csv')
+
+        assert resolved.is_file()
+        assert str(resolved).startswith(str(service.clone_dir))
+
+    def test_error_message_names_allowed_suffixes(self, service):
+        """対象外の拡張子のエラー文に `.md / .csv` が示されることを確認する。"""
+        with pytest.raises(VaultPathError, match=r'only \.md / \.csv files are accessible'):
+            service.validate_path('40_Knowledge/data.txt')
 
     def test_rejects_symlink(self, service, tmp_path):
         """symlink 経由の読み出しを拒否することを確認する。"""
@@ -117,6 +132,27 @@ class TestVaultServiceReadNote:
         assert note['frontmatter'] == {}
         assert '# 壊れたノート' in note['body']
 
+    def test_csv_returns_raw_body_without_frontmatter(self, service):
+        """CSV は frontmatter を解析せず、全文を body・ファイル名をタイトルにすることを確認する。"""
+        note = service.read_note('40_Knowledge/ledger.csv')
+
+        assert note['frontmatter'] == {}
+        assert note['body'] == note['content']
+        assert note['body'].startswith('id,item,status\n')
+        assert note['title'] == 'ledger'
+        assert note['github_url'].endswith('40_Knowledge/ledger.csv?plain=1')
+
+    def test_csv_starting_with_dashes_is_not_parsed_as_frontmatter(self, service):
+        """先頭が `---` の CSV でも frontmatter として削らないことを確認する。"""
+        odd = service.clone_dir / '00_Inbox' / 'odd.csv'
+        odd.write_text('---\ntitle: x\n---\na,b\n', encoding='utf-8')
+
+        note = service.read_note('00_Inbox/odd.csv')
+
+        assert note['frontmatter'] == {}
+        assert note['body'].startswith('---\ntitle: x')
+        assert note['title'] == 'odd'
+
     def test_missing_file_raises_file_not_found(self, service):
         """存在しないノートは FileNotFoundError になることを確認する。"""
         with pytest.raises(FileNotFoundError):
@@ -124,11 +160,14 @@ class TestVaultServiceReadNote:
 
 
 class TestVaultServiceIterNotePaths:
-    def test_lists_markdown_excluding_excluded_dirs(self, service):
-        """`.md` だけを列挙し、除外ディレクトリと非 Markdown を外すことを確認する。"""
+    def test_lists_markdown_and_csv_excluding_excluded_dirs(self, service):
+        """`.md` と `.csv` を列挙し、除外ディレクトリとそれ以外の拡張子を外すことを確認する。"""
+        (service.clone_dir / 'scripts' / 'hidden.csv').write_text('a,b\n', encoding='utf-8')
         paths = set(service.iter_note_paths())
 
         assert '40_Knowledge/sample.md' in paths
+        assert '40_Knowledge/ledger.csv' in paths
+        assert 'scripts/hidden.csv' not in paths
         assert '00_Inbox/keep.md' in paths
         assert 'scripts/tool.md' not in paths
         assert '40_Knowledge/data.txt' not in paths
@@ -160,12 +199,26 @@ class TestVaultServiceListTree:
         assert sample['size'] > 0
         assert sample['github_url'].endswith('40_Knowledge/sample.md?plain=1')
 
-    def test_only_markdown_files_appear(self, service):
-        """`.md` 以外がツリーに出ないことを確認する。"""
+    def test_only_indexable_files_appear(self, service):
+        """`.md` / `.csv` だけがツリーに出て、それ以外の拡張子は出ないことを確認する。"""
         tree = service.list_tree()
         knowledge = next(c for c in tree['root']['children'] if c['name'] == '40_Knowledge')
+        names = {c['name'] for c in knowledge['children']}
 
-        assert 'data.txt' not in {c['name'] for c in knowledge['children']}
+        assert 'ledger.csv' in names
+        assert 'data.txt' not in names
+
+    def test_directory_with_only_csv_appears(self, service):
+        """`.csv` だけのディレクトリもツリーに出て、タイトルは拡張子抜きになることを確認する。"""
+        (service.clone_dir / '50_Ledgers').mkdir()
+        (service.clone_dir / '50_Ledgers' / 'log.csv').write_text('a,b\n1,2\n', encoding='utf-8')
+
+        tree = service.list_tree()
+        ledgers = next(c for c in tree['root']['children'] if c['name'] == '50_Ledgers')
+
+        assert [c['name'] for c in ledgers['children']] == ['log.csv']
+        assert ledgers['children'][0]['title'] == 'log'
+
 
 
 class TestVaultServiceGithubUrl:
@@ -391,7 +444,7 @@ class TestVaultServiceHeadInfo:
         assert committed_at is not None
 
 
-class TestVaultServiceChangedMdPaths:
+class TestVaultServiceChangedNotePaths:
     def test_reports_added_and_removed_markdown(self, service):
         """2 commit 間で追加・削除された .md を分けて返すことを確認する。"""
         before, _ = service.head_info()
@@ -401,7 +454,7 @@ class TestVaultServiceChangedMdPaths:
         service._run_git(['commit', '-m', 'change'], for_commit=True)
         after, _ = service.head_info()
 
-        changed, removed = service.changed_md_paths(before, after)
+        changed, removed = service.changed_note_paths(before, after)
 
         assert '00_Inbox/added.md' in changed
         assert '00_Inbox/keep.md' in removed
@@ -410,13 +463,14 @@ class TestVaultServiceChangedMdPaths:
         """日本語名の追加・rename も拾うことを確認する（git の引用エスケープ対策）。"""
         before, _ = service.head_info()
         (service.clone_dir / '30_Areas').mkdir(exist_ok=True)
-        (service.clone_dir / '30_Areas' / '職務経歴書（英語）.md').write_text('# 新規\n', encoding='utf-8')
+        target = service.clone_dir / '30_Areas' / '職務経歴書（英語）.md'
+        target.write_text('# 新規\n', encoding='utf-8')
         service._run_git(['mv', '00_Inbox/keep.md', '00_Inbox/残す.md'])
         service._run_git(['add', '-A'])
         service._run_git(['commit', '-m', 'japanese names'], for_commit=True)
         after, _ = service.head_info()
 
-        changed, removed = service.changed_md_paths(before, after)
+        changed, removed = service.changed_note_paths(before, after)
 
         assert '30_Areas/職務経歴書（英語）.md' in changed
         assert '00_Inbox/残す.md' in changed
@@ -431,14 +485,31 @@ class TestVaultServiceChangedMdPaths:
         service._run_git(['commit', '-m', 'excluded change'], for_commit=True)
         after, _ = service.head_info()
 
-        changed, removed = service.changed_md_paths(before, after)
+        changed, removed = service.changed_note_paths(before, after)
 
         assert changed == []
         assert removed == []
 
+    def test_picks_up_csv_with_non_ascii_name(self, service):
+        """日本語名の `.csv` の追加・削除も拾い、`.txt` は無視することを確認する。"""
+        before, _ = service.head_info()
+        (service.clone_dir / '30_Areas').mkdir(exist_ok=True)
+        ledger = service.clone_dir / '30_Areas' / '台帳（サンプル）.csv'
+        ledger.write_text('a,b\n1,2\n', encoding='utf-8')
+        (service.clone_dir / '30_Areas' / 'メモ.txt').write_text('x\n', encoding='utf-8')
+        (service.clone_dir / '40_Knowledge' / 'ledger.csv').unlink()
+        service._run_git(['add', '-A'])
+        service._run_git(['commit', '-m', 'csv change'], for_commit=True)
+        after, _ = service.head_info()
+
+        changed, removed = service.changed_note_paths(before, after)
+
+        assert changed == ['30_Areas/台帳（サンプル）.csv']
+        assert removed == ['40_Knowledge/ledger.csv']
+
     def test_returns_empty_without_before_commit(self, service):
         """before が無い（初回）ときは空を返すことを確認する。"""
-        assert service.changed_md_paths(None, 'abc123') == ([], [])
+        assert service.changed_note_paths(None, 'abc123') == ([], [])
 
 
 class TestVaultServiceEnsureRepo:
@@ -755,6 +826,24 @@ class TestVaultServiceLock:
 
         with service.lock():
             pass
+
+
+class TestServicesIndexableSuffix:
+    @pytest.mark.parametrize(
+        ('path', 'expected'),
+        [
+            ('40_Knowledge/sample.md', '.md'),
+            ('30_Areas/台帳.csv', '.csv'),
+            ('notes/file.txt', None),
+            ('notes/file.csv.bak', None),
+            ('notes/file.CSV', None),
+            ('.md', None),
+            ('', None),
+        ],
+    )
+    def test_returns_suffix_only_for_indexable_files(self, path, expected):
+        """`.md` / `.csv` で終わるパスだけ拡張子を返し、それ以外は None になることを確認する。"""
+        assert indexable_suffix(path) == expected
 
 
 class TestDecodeNoteBytes:

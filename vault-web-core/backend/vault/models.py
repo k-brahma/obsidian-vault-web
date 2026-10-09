@@ -166,7 +166,7 @@ class VaultConfig(models.Model):
 
 
 class Note(models.Model):
-    """インデックス済みノート 1 件（vault の ``.md`` ファイルに 1:1 対応）。
+    """インデックス済みノート 1 件（vault の ``.md`` / ``.csv`` ファイルに 1:1 対応）。
 
     ``(user, path)`` で一意。``content_hash`` は再インデックス要否の判定に使い、
     変化がなければチャンク再生成と embedding をスキップする。

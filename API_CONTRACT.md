@@ -39,7 +39,7 @@ backend（Django Ninja）と frontend（SvelteKit）を別々に作るための�
 
 ### `POST /api/vault/sync/`
 
-`git fetch` + `pull --ff-only`（または rebase）→ 変更のあった `.md` だけ再インデックス。同期処理は同時に 1 本だけ（ロック中は 409）。
+`git fetch` + `pull --ff-only`（または rebase）→ 変更のあった `.md` / `.csv` だけ再インデックス。同期処理は同時に 1 本だけ（ロック中は 409）。
 
 ```json
 {
@@ -60,7 +60,7 @@ backend（Django Ninja）と frontend（SvelteKit）を別々に作るための�
 
 ### `GET /api/vault/tree/`
 
-vault の `.md` を含むディレクトリツリー。除外ディレクトリ（ドット始まり、`scripts`、`tmp`、`logs`、`config`、`templates`）は含めない。ファイルは `.md` のみ。
+vault の `.md` を含むディレクトリツリー。除外ディレクトリ（ドット始まり、`scripts`、`tmp`、`logs`、`config`、`templates`）は含めない。ファイルは `.md` と `.csv` のみ。
 
 ```json
 {
@@ -114,7 +114,7 @@ vault の `.md` を含むディレクトリツリー。除外ディレクトリ�
 
 - `content` は frontmatter 込みの生テキスト。`body` は frontmatter を除いた本文。
 - `backlinks` は第1段階では**空配列でもよい**（インデックスに wikilink があれば返す）。
-- 400: path が不正（`..`、絶対パス、`.md` 以外、除外ディレクトリ）
+- 400: path が不正（`..`、絶対パス、`.md` / `.csv` 以外、除外ディレクトリ）
 - 404: 存在しない
 
 ### `GET /api/vault/resolve/?name=<wikilink 名>`
@@ -154,6 +154,8 @@ vault の `.md` を含むディレクトリツリー。除外ディレクトリ�
 - `snippet` はプレーンテキスト（HTML なし）。前後 80 文字程度。
 - `heading` は該当チャンクの見出し（なければ `null`）。
 - 空の `q` は 400。
+
+**CSV の扱い**: vault の `.csv`（応募記録・候補一覧などの台帳）も `.md` と同じ安全規則でインデックス・閲覧の対象にする。`GET /notes/?path=…` では `body` = `content` = CSV の生テキスト、`frontmatter` は `{}`、`title` は拡張子を除いたファイル名、`backlinks` は常に空。ツリーと検索結果にも出る。検索チャンクは「ヘッダ行 + 連続するデータ行」で、`heading` はヘッダを 1 行目としたレコード番号の範囲（例 `rows 2-15`、1 行なら `row 7`）。したがって AI チャットの `sources` にも `.csv` のパスが入りうる。wikilink（`/resolve/`）の解決先は `.md` だけ。
 
 ## 4. クイックメモ（Inbox に新規追加）
 
