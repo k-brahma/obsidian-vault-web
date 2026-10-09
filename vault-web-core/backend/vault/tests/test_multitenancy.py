@@ -2068,7 +2068,9 @@ class TestVaultConfigThrottle:
         settings.THROTTLE_VAULT_CAPTURE_RATE = '1/m'
         settings.THROTTLE_VAULT_CHAT_RATE = '1/m'
         monkeypatch.setattr(
-            vault_api, 'stream_concierge_reply', lambda system, messages: iter(['回答'])
+            vault_api,
+            'run_concierge',
+            lambda service, thread, question: iter([('sources', []), ('delta', '回答')]),
         )
         thread = ChatThread.objects.create(user=user, title='t')
         capture = {'title': 'メモ', 'body': '本文'}

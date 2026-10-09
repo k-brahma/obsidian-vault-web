@@ -1190,6 +1190,59 @@ class VaultService:
         _sort_tree(root)
         return {'root': root}
 
+    def list_dir(self, path: str = '') -> list[dict]:
+        """1 つのディレクトリの直下（サブディレクトリとインデックス対象ファイル）を返す。
+
+        AI コンシェルジュの ``list_dir`` ツール用。:meth:`list_tree` はツリー全体と
+        タイトル・更新日時まで組み立てるため、AI が 1 階層ずつ覗く用途には重い。
+        ここでは :meth:`iter_note_paths` だけを使い、名前と種別に絞る。
+
+        パスの規則は :meth:`validate_path` と同じ（バックスラッシュ・絶対パス・``..``・
+        ドット始まり・除外ディレクトリを拒否する）。ただし対象はディレクトリなので
+        拡張子は問わない。インデックス対象を 1 つも含まないディレクトリは
+        :meth:`list_tree` と同じく存在しないものとして扱う。
+
+        :param path: vault ルートからの相対パス。空文字・``/``・``.`` はルート。
+        :return: ``name`` / ``path`` / ``type``（``dir`` か ``file``）の dict の
+            リスト。ディレクトリ（名前順）→ ファイル（名前順）。
+        :raises VaultPathError: パスが安全規則に反する場合。
+        :raises FileNotFoundError: そのディレクトリにインデックス対象が無い場合。
+        """
+        raw = (path or '').strip()
+        if raw in ('/', '.'):
+            raw = ''
+        if '\\' in raw:
+            raise VaultPathError('backslash is not allowed in path')
+        if raw.startswith('/') or (len(raw) > 1 and raw[1] == ':'):
+            raise VaultPathError('absolute path is not allowed')
+
+        parts = [p for p in raw.split('/') if p != '']
+        if any(p == '..' for p in parts):
+            raise VaultPathError('parent directory reference is not allowed')
+        if self._is_excluded_dir(parts):
+            raise VaultPathError('path is outside the indexed area')
+
+        depth = len(parts)
+        children: dict[str, str] = {}
+        for note_path in self.iter_note_paths():
+            segments = note_path.split('/')
+            if len(segments) <= depth or segments[:depth] != parts:
+                continue
+            name = segments[depth]
+            kind = 'file' if len(segments) == depth + 1 else 'dir'
+            children.setdefault(name, kind)
+
+        if parts and not children:
+            raise FileNotFoundError('/'.join(parts))
+
+        prefix = '/'.join(parts)
+        entries = [
+            {'name': name, 'path': f'{prefix}/{name}' if prefix else name, 'type': kind}
+            for name, kind in children.items()
+        ]
+        entries.sort(key=lambda e: (0 if e['type'] == 'dir' else 1, e['name']))
+        return entries
+
     def _index_lookup(self, paths: list[str]):
         """ツリー表示に使うインデックス済み Note をまとめて引く。
 

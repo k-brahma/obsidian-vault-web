@@ -6,7 +6,8 @@
 ユーザーは ``status/`` と ``config/`` 系以外で 409 ``vault not configured`` を
 受け取り、frontend は ``/settings/vault`` へ誘導する。
 
-チャットの SSE は ``sources`` → ``delta``（複数）→ ``done`` の順にイベントを流す。
+チャットの SSE は ``sources`` → ``tool`` / ``delta``（複数）→ ``sources`` → ``done``
+の順にイベントを流す（API_CONTRACT §5）。
 
 **唯一の例外が音声対話の Webhook**（``voice/tools/search/``）で、ElevenLabs から
 呼ばれるため JWT を持たない。共有秘密ヘッダで呼び出し元を、``vault_session`` で
@@ -27,14 +28,7 @@ from ninja.errors import HttpError
 
 from accounts.auth import AuthBearer
 
-from .ai_service import (
-    AI_ERROR_MESSAGE,
-    build_concierge_system_prompt,
-    build_history_messages,
-    public_sources,
-    retrieve_sources,
-    stream_concierge_reply,
-)
+from .ai_service import AI_ERROR_MESSAGE, retrieve_sources, run_concierge
 from .embeddings import embedding_enabled
 from .indexer import sync_and_index
 from .models import ChatMessage, ChatThread, Note, NoteChunk, SyncState, VaultConfig
@@ -64,6 +58,7 @@ from .schemas import (
 )
 from .search import hybrid_search
 from .services import (
+    INDEXABLE_SUFFIXES,
     VaultBusyError,
     VaultError,
     VaultGitError,
@@ -353,20 +348,29 @@ def resolve_note(user, name: str) -> Note | None:
     """タイトル完全一致 → ファイル名一致の順で 1 件に絞る。
 
     同名が複数あるときは Obsidian と同じく最も浅いパスを選ぶ。大文字小文字は
-    区別しない。対象は ``user`` の ``.md`` だけ（インデックスには ``.csv`` も
-    入るが、wikilink の解決先にはしない）。
+    区別しない。まず ``user`` の ``.md`` だけで探し、見つからないときに限って
+    ``.csv`` へ落ちる（AI が台帳 CSV を ``[[ファイル名]]`` で引用するため。
+    同名の ``.md`` があるときに CSV が勝つことはない）。
 
     :return: 見つかった :class:`~vault.models.Note`。無ければ ``None``。
     """
-    owned = Note.objects.filter(user=user, path__endswith='.md')
+    for suffix in INDEXABLE_SUFFIXES:
+        note = _resolve_note_with_suffix(user, name, suffix)
+        if note is not None:
+            return note
+    return None
+
+
+def _resolve_note_with_suffix(user, name: str, suffix: str) -> Note | None:
+    owned = Note.objects.filter(user=user, path__endswith=suffix)
     by_title = list(owned.filter(title__iexact=name))
     if by_title:
         return min(by_title, key=lambda n: (n.path.count('/'), n.path))
 
-    lowered = f'{name.lower()}.md'
+    lowered = f'{name.lower()}{suffix}'
     by_filename = [
         note
-        for note in owned.filter(path__iendswith=f'{name}.md')
+        for note in owned.filter(path__iendswith=f'{name}{suffix}')
         if note.path.rsplit('/', 1)[-1].lower() == lowered
     ]
     if by_filename:
@@ -498,12 +502,21 @@ def delete_thread(request, thread_id: int):
 def send_chat_message(request, thread_id: int, payload: ChatSendSchema):
     """質問を送り、vault を根拠にした返信を SSE でストリーミングする。
 
+    回答の組み立て（検索・ツールのループ・Anthropic 呼び出し）は
+    :func:`vault.ai_service.run_concierge` が持ち、ここはそのイベントを SSE に
+    写して、完了後に assistant 発言を保存するだけにする。
+
     イベント形式:
 
-    - ``data: {"sources": [...]}`` … 検索で使った根拠ノート（最初に 1 回）
+    - ``data: {"sources": [...]}`` … 最初の検索の根拠（最初に 1 回）と、AI が
+      実際に受け取った根拠をまとめたもの（``done`` の直前にもう 1 回）
+    - ``data: {"tool": {...}}`` … ツール呼び出しの開始 / 完了（``id`` / ``name`` /
+      ``status`` / ``label`` / ``detail``）
     - ``data: {"delta": "..."}`` … 返信テキストの断片
     - ``data: {"done": true, "message_id": N}`` … 完了（保存済み assistant の id）
-    - ``data: {"error": "..."}`` … 失敗
+    - ``data: {"error": "..."}`` … 失敗（内部情報は出さない）
+
+    保存する ``ChatMessage.sources`` は最後の ``sources`` イベントと同じもの。
     """
     service = require_service(request)
     thread = get_object_or_404(ChatThread, id=thread_id, user=request.auth)
@@ -515,38 +528,32 @@ def send_chat_message(request, thread_id: int, payload: ChatSendSchema):
         thread.title = question.strip()[:TITLE_FROM_MESSAGE_CHARS]
         thread.save(update_fields=['title', 'updated_at'])
 
-    history = build_history_messages(thread)
+    def _sse(data: dict) -> str:
+        return f'data: {json.dumps(data, ensure_ascii=False)}\n\n'
 
     def event_stream():
-        try:
-            sources = retrieve_sources(service, question)
-        except Exception:
-            logger.exception('source retrieval failed (thread=%s)', thread.id)
-            sources = []
-
-        visible = public_sources(sources)
-        yield f'data: {json.dumps({"sources": visible}, ensure_ascii=False)}\n\n'
-
         chunks: list[str] = []
+        sources: list[dict] = []
         try:
-            system = build_concierge_system_prompt(sources)
-            for chunk in stream_concierge_reply(system, history):
-                chunks.append(chunk)
-                yield f'data: {json.dumps({"delta": chunk}, ensure_ascii=False)}\n\n'
+            for kind, data in run_concierge(service, thread, question):
+                if kind == 'delta':
+                    chunks.append(data)
+                elif kind == 'sources':
+                    sources = data
+                yield _sse({kind: data})
         except Exception:
             logger.exception('AI chat streaming failed (thread=%s)', thread.id)
-            error = json.dumps({'error': AI_ERROR_MESSAGE}, ensure_ascii=False)
-            yield f'data: {error}\n\n'
+            yield _sse({'error': AI_ERROR_MESSAGE})
             return
 
         message = ChatMessage.objects.create(
             thread=thread,
             role=ChatMessage.ROLE_ASSISTANT,
             content=''.join(chunks),
-            sources=visible,
+            sources=sources,
         )
         thread.save(update_fields=['updated_at'])
-        yield f'data: {json.dumps({"done": True, "message_id": message.id})}\n\n'
+        yield _sse({'done': True, 'message_id': message.id})
 
     response = StreamingHttpResponse(event_stream(), content_type='text/event-stream')
     response['Cache-Control'] = 'no-cache'

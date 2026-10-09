@@ -857,3 +857,43 @@ class TestDecodeNoteBytes:
 
     def test_stray_nul_is_removed(self):
         assert decode_note_bytes(b'a\x00b') == 'ab'
+
+
+class TestVaultServiceListDir:
+    def test_lists_root_directories_without_excluded_ones(self, service):
+        """ルート直下は対象を含むディレクトリだけで、除外ディレクトリは出さないことを確認する。"""
+        entries = service.list_dir('')
+
+        assert [(e['name'], e['type']) for e in entries] == [
+            ('00_Inbox', 'dir'),
+            ('10_Daily', 'dir'),
+            ('40_Knowledge', 'dir'),
+        ]
+
+    @pytest.mark.parametrize('root', ['/', '.', '  '])
+    def test_treats_slash_and_dot_as_root(self, service, root):
+        """'/' や '.' や空白はルートとして扱うことを確認する。"""
+        assert service.list_dir(root) == service.list_dir('')
+
+    def test_lists_files_with_relative_paths(self, service):
+        """直下のファイルをルートからのパス付きで返し、対象外の拡張子は出さないことを確認する。"""
+        entries = service.list_dir('40_Knowledge/')
+
+        assert entries == [
+            {'name': 'ledger.csv', 'path': '40_Knowledge/ledger.csv', 'type': 'file'},
+            {'name': 'sample.md', 'path': '40_Knowledge/sample.md', 'type': 'file'},
+            {'name': '別のノート.md', 'path': '40_Knowledge/別のノート.md', 'type': 'file'},
+        ]
+
+    @pytest.mark.parametrize(
+        'path', ['..', '40_Knowledge/../..', 'scripts', '.git', '/etc', 'C:/x', 'a\\b']
+    )
+    def test_rejects_unsafe_paths(self, service, path):
+        """validate_path と同じ規則に反するディレクトリは VaultPathError になることを確認する。"""
+        with pytest.raises(VaultPathError):
+            service.list_dir(path)
+
+    def test_missing_directory_raises_not_found(self, service):
+        """インデックス対象を含まないディレクトリは FileNotFoundError になることを確認する。"""
+        with pytest.raises(FileNotFoundError):
+            service.list_dir('no_such_dir')

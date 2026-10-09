@@ -246,21 +246,51 @@ source: vault-web
 {"message": "最近読んだ本のメモを要約して"}
 ```
 
-`Content-Type: text/event-stream`。SSE の形式は次のとおり（`sources` → `delta` → `done`）:
+`Content-Type: text/event-stream`。SSE の形式は次のとおり（`sources` → `tool` / `delta`（交互に何度でも）→ `sources` → `done`）:
 
 ```
 data: {"sources": [{"path": "...", "title": "...", "heading": "## ...", "github_url": "..."}]}
 
+data: {"delta": "まず台帳を探します。"}
+
+data: {"tool": {"id": "toolu_01", "name": "search_vault", "status": "start", "label": "検索: 台帳"}}
+
+data: {"tool": {"id": "toolu_01", "name": "search_vault", "status": "done", "label": "検索: 台帳", "detail": "5件"}}
+
+data: {"tool": {"id": "toolu_02", "name": "read_note", "status": "start", "label": "読む: 40_Knowledge/ledger.csv"}}
+
+data: {"tool": {"id": "toolu_02", "name": "read_note", "status": "done", "label": "読む: 40_Knowledge/ledger.csv", "detail": "120字中 1-120字"}}
+
+data: {"delta": "\n\n"}
+
 data: {"delta": "回答の断片"}
 
-data: {"delta": "…"}
+data: {"sources": [{"path": "...", "title": "...", "heading": "## ...", "github_url": "..."}, {"path": "40_Knowledge/ledger.csv", "title": "ledger", "heading": null, "github_url": "..."}]}
 
 data: {"done": true, "message_id": 34}
 ```
 
-- 最初に `sources`（検索で使ったノート、最大 8 件）を 1 回流し、その後 `delta` を流す。
-- 失敗時は `data: {"error": "..."}` で終わる。
-- 回答本文には出典を `[[ノート名#見出し]]` の形で含めるよう system prompt で指示する。frontend は `[[…]]` を `/vault/note?path=` へのリンクに変換する（`resolve` API で解決）。
+**回答の組み立て（読み取り専用の tool use ループ）**
+
+1. 質問文で 1 回検索し（最大 8 チャンク）、その本文を system prompt の「根拠ノート」に入れる（warm start）。
+2. AI は次の 3 つのツールを必要なだけ呼べる。どれも利用者本人の `VaultService` を通るので、パスの規則（`..`・絶対パス・ドット始まり・除外ディレクトリの拒否）と利用者ごとの隔離はノート閲覧 API と同じ。
+   - `search_vault(query, limit=8)` … §3 と同じハイブリッド検索。`path` / `title` / `heading` / `snippet` / `score` だけを返す（本文は返さない）。`limit` は最大 20。
+   - `read_note(path, offset=0)` … `.md` / `.csv` の本文（frontmatter を除く）を 8,000 字ずつ返す（`total_chars` / `offset` / `text` / `truncated`）。
+   - `list_dir(path="")` … ディレクトリ直下のサブディレクトリと `.md` / `.csv` の名前（最大 200 件）。
+3. 不正なパス・存在しないノートは例外にせず、エラーのツール結果（`is_error`）として AI に返す。
+4. 上限: ツールを使えるのは 8 ラウンドまで。経過 150 秒、またはツール出力の合計 60,000 字に達したらツールを打ち切り、ツールを禁止した最終ラウンド（`tool_choice: none`）で必ず回答させる。
+
+**イベント**
+
+- `sources` は 2 回流れる。1 回目は最初の検索の根拠（最大 8 件）。2 回目は `done` の直前で、1 回目 + AI が受け取った `search_vault` の結果 + `read_note` で読んだノート（`heading` は `null`）を `path` + `heading` で重複除去したもの（先に出た順、最大 30 件）。**2 回目が `ChatMessage.sources` に保存される**。frontend は届くたびに置き換える。
+- `tool` はツール 1 回ごとに `status: "start"` と `status: "done"` の 2 回流れる。
+  - `id` … Anthropic の tool_use id（start と done の対応付け用）
+  - `name` … `search_vault` / `read_note` / `list_dir`
+  - `label` … 日本語の 1 行（`検索: <query>` / `読む: <path>` / `一覧: <path または ルート>`）。start と done で同じ
+  - `detail` … done のみ。`5件` / `8000字中 1-8000字` / `不正なパス` / `見つかりません` / `出力の上限に到達` など
+- `delta` は返信テキストの断片。ツールの前後で文章が分かれるときは、前のラウンドの文章と次のラウンドの文章の間に `"\n\n"` を 1 回挟む（frontend は delta をそのまま連結する）。保存される本文は delta の連結。
+- 失敗時は `data: {"error": "..."}` で終わる（汎用の文言のみ。内部情報は出さない）。このとき assistant 発言は保存しない。
+- 回答本文には出典を `[[ノート名#見出し]]` の形で含めるよう system prompt で指示する（CSV は `[[ファイル名]]`。拡張子なし）。frontend は `[[…]]` を `/vault/note?path=` へのリンクに変換する（`resolve` API で解決）。
 - ユーザー発言は受信時に保存、assistant 発言は完了時に保存。
 - AI は**読み取り専用**。vault への書き込みツールは持たせない。
 

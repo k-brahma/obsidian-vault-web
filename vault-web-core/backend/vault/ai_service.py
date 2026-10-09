@@ -1,21 +1,31 @@
 """AI コンシェルジュ（RAG チャット）の Anthropic 連携。
 
-検索で集めた根拠チャンクを system prompt に埋め込み、返信を SSE 用に
-chunk 単位で yield する。AI には vault への書き込みツールを与えない
-（読み取り専用）。
+1 回の質問は次の流れで答える（:func:`run_concierge`）。
+
+1. 質問で検索した根拠チャンク（warm start）を system prompt に埋め込む
+2. Anthropic tool use のループで、AI が必要なだけ ``search_vault`` /
+   ``read_note`` / ``list_dir`` を呼ぶ（回数・時間・出力量に上限あり）
+3. 返信テキストを断片ごとに yield し、最後に AI が実際に見た根拠をまとめて返す
+
+AI に渡すツールはすべて読み取り専用（:mod:`vault.ai_tools`）で、vault への
+書き込み手段は持たせない。
 """
 
 import logging
+import time
+from collections.abc import Callable, Iterator
 
 import anthropic
 from django.conf import settings
 
 from core.ai_prompts import load_prompt_template
 
+from .ai_tools import TOOLS, ConciergeToolbox, tool_label
 from .search import hybrid_search
 
 logger = logging.getLogger('vault')
 
+#: 1 回の API 呼び出し（1 ラウンド）で生成させる最大トークン数。
 MAX_TOKENS = 4096
 
 #: system prompt に含める会話履歴の上限（直近 N 件）。
@@ -23,6 +33,27 @@ HISTORY_LIMIT = 30
 
 #: 1 回の質問で根拠として渡すチャンク数の上限。
 DEFAULT_SOURCE_LIMIT = 8
+
+#: ツールを使えるラウンド数の上限。使い切ったら、ツールを禁止した最終ラウンドを
+#: 1 回だけ行って必ず回答させる（API 呼び出しは最大 ``MAX_TOOL_ROUNDS + 1`` 回）。
+MAX_TOOL_ROUNDS = 8
+
+#: ツールを呼ばせ続けてよい経過時間（秒）。超えたら次のラウンドで回答させる。
+#: 本番 gunicorn の timeout（300 秒）に対し、最終ラウンドの生成時間を残すための値。
+TOOL_DEADLINE_SECONDS = 150
+
+#: 最後の ``sources`` イベント（= ``ChatMessage.sources``）に載せる根拠の上限。
+MAX_FINAL_SOURCES = 30
+
+#: 前のラウンドの文章と次のラウンドの文章の間に挟む区切り（frontend は delta を
+#: そのまま連結するので、挟まないと文がつながってしまう）。
+ROUND_TEXT_SEPARATOR = '\n\n'
+
+#: ツールを打ち切るときに最後のツール結果へ添える指示。
+FORCE_ANSWER_NOTE = (
+    'ツールの利用上限に達しました。これ以上ツールは使えません。'
+    'ここまでに得た情報だけで回答してください。'
+)
 
 #: SSE でクライアントに返す汎用エラーメッセージ（内部情報を漏らさない）。
 AI_ERROR_MESSAGE = 'AI の応答生成に失敗しました。しばらくしてからもう一度お試しください。'
@@ -82,7 +113,12 @@ def source_wikilink(source: dict) -> str:
 
 
 def build_concierge_system_prompt(sources: list[dict]) -> str:
-    """根拠チャンクを埋め込んだコンシェルジュ用 system prompt を組み立てる。"""
+    """最初の検索で得た根拠チャンクを埋め込んだコンシェルジュ用 system prompt を組み立てる。
+
+    ここに入るのは warm start の結果だけで、AI はこれを手がかりにツールで
+    追加の検索・通読を行う（:func:`run_concierge`）。ツールの使い方の指示は
+    テンプレート側に書く。
+    """
     if sources:
         blocks = [
             f'### [[{source_wikilink(source)}]] ({source["path"]})\n{source.get("content", "")}'
@@ -97,23 +133,172 @@ def build_concierge_system_prompt(sources: list[dict]) -> str:
 
 
 def build_history_messages(thread) -> list[dict]:
-    """スレッドの会話履歴を Anthropic API の messages 形式へ変換する。"""
+    """スレッドの会話履歴を Anthropic API の messages 形式へ変換する。
+
+    API は空の本文と同じ role の連続を拒否する。失敗した turn（user だけ保存されて
+    assistant が無い）が履歴に残っていても次の質問が通るよう、空の発言は落とし、
+    同じ role が続くときは本文を連結して 1 件にする。
+    """
     messages = list(thread.messages.order_by('-created_at', '-id')[:HISTORY_LIMIT])
     messages.reverse()
-    return [{'role': m.role, 'content': m.content} for m in messages]
+    history: list[dict] = []
+    for m in messages:
+        content = (m.content or '').strip()
+        if not content:
+            continue
+        if history and history[-1]['role'] == m.role:
+            history[-1]['content'] += '\n\n' + content
+            continue
+        history.append({'role': m.role, 'content': content})
+    return history
 
 
-def stream_concierge_reply(system: str, messages: list[dict]):
-    """assistant の返信テキストを chunk 単位で yield するジェネレータ。
 
-    呼び出し側（API 層）が chunk を SSE として配信し、完了後に全文を
-    ``ChatMessage`` として保存する。
+
+def merge_sources(sources: list[dict], limit: int = MAX_FINAL_SOURCES) -> list[dict]:
+    """根拠の一覧を ``path`` + ``heading`` で重複除去し、先に出た順で上限件数に絞る。
+
+    最初の検索結果・``search_vault`` の結果・``read_note`` で読んだノートを
+    1 本にまとめ、最後の ``sources`` イベントと ``ChatMessage.sources`` にする。
+    ノート全体を読んだ分は ``heading`` が ``None`` なので、同じノートの見出し付き
+    チャンクとは別の行として残る（frontend の重複除去と同じ規則）。
     """
+    seen = set()
+    merged = []
+    for source in sources:
+        key = (source['path'], source.get('heading') or '')
+        if key in seen:
+            continue
+        seen.add(key)
+        merged.append(source)
+        if len(merged) >= limit:
+            break
+    return merged
+
+
+def _assistant_content(blocks) -> list[dict]:
+    """API 応答の content ブロックを、次のリクエストの assistant 発言の形に戻す。
+
+    空のテキストブロックは API に拒否されるので落とす。
+    """
+    content = []
+    for block in blocks:
+        if block.type == 'text':
+            if block.text:
+                content.append({'type': 'text', 'text': block.text})
+        elif block.type == 'tool_use':
+            content.append(
+                {'type': 'tool_use', 'id': block.id, 'name': block.name, 'input': block.input}
+            )
+    return content
+
+
+def run_concierge(
+    service,
+    thread,
+    question: str,
+    *,
+    clock: Callable[[], float] = time.monotonic,
+) -> Iterator[tuple[str, object]]:
+    """1 回の質問に、読み取り専用ツールを使うループで答えるジェネレータ。
+
+    API 層（SSE）と Anthropic API のあいだの責務をここに集める。API 層は
+    yield されるイベントを SSE に写し、完了後に保存するだけにする。
+
+    yield するイベント:
+
+    - ``('sources', list[dict])`` … 最初に 1 回（warm start の検索結果）、最後に
+      もう 1 回（AI が実際に受け取った根拠をまとめたもの。:func:`merge_sources`）
+    - ``('tool', dict)`` … ツール 1 回ごとに ``status`` が ``start`` と ``done`` の 2 回。
+      ``id`` / ``name`` / ``status`` / ``label`` と、``done`` では ``detail``
+    - ``('delta', str)`` … 返信テキストの断片。ラウンドをまたいで文章が続くときは
+      間に :data:`ROUND_TEXT_SEPARATOR` を 1 回挟む
+
+    ループの上限:
+
+    - ツールを使えるのは :data:`MAX_TOOL_ROUNDS` ラウンドまで
+    - 経過が :data:`TOOL_DEADLINE_SECONDS` を超えたら、またはツール出力の合計が
+      上限（:data:`vault.ai_tools.TOOL_OUTPUT_BUDGET_CHARS`）に達したら打ち切る
+    - 打ち切ったときは ``tool_choice={'type': 'none'}`` の最終ラウンドで必ず答えさせる
+
+    最初の検索の失敗はログに残して根拠なしで続ける。Anthropic API の失敗は
+    呼び出し側へそのまま送出する（API 層が汎用エラーに置き換える）。
+
+    :param service: 利用者の :class:`~vault.services.VaultService`。検索もツールも
+        これを通すので、他ユーザーのノートには届かない。
+    :param thread: 質問（ユーザー発言）を保存済みの ``ChatThread``。
+    :param question: 今回の質問文（warm start の検索語）。
+    :param clock: 経過時間の計測に使う時計（テストで差し替える）。
+    """
+    try:
+        found = retrieve_sources(service, question)
+    except Exception:
+        logger.exception('source retrieval failed (thread=%s)', thread.id)
+        found = []
+
+    initial = public_sources(found)
+    yield 'sources', initial
+
+    system = build_concierge_system_prompt(found)
+    messages = build_history_messages(thread)
+    toolbox = ConciergeToolbox(service)
+    collected = list(initial)
     client = _build_client()
-    with client.messages.stream(
-        model=settings.ANTHROPIC_MODEL,
-        max_tokens=MAX_TOKENS,
-        system=system,
-        messages=messages,
-    ) as stream:
-        yield from stream.text_stream
+    started = clock()
+
+    tool_rounds = 0
+    force_answer = False
+    wrote_text = False
+    while True:
+        request = {
+            'model': settings.ANTHROPIC_MODEL,
+            'max_tokens': MAX_TOKENS,
+            'system': system,
+            'messages': messages,
+            'tools': TOOLS,
+        }
+        if force_answer:
+            request['tool_choice'] = {'type': 'none'}
+
+        round_has_text = False
+        with client.messages.stream(**request) as stream:
+            for text in stream.text_stream:
+                if not text:
+                    continue
+                if wrote_text and not round_has_text:
+                    yield 'delta', ROUND_TEXT_SEPARATOR
+                round_has_text = True
+                yield 'delta', text
+            message = stream.get_final_message()
+        wrote_text = wrote_text or round_has_text
+
+        tool_uses = [block for block in message.content if block.type == 'tool_use']
+        if force_answer or message.stop_reason != 'tool_use' or not tool_uses:
+            break
+
+        tool_rounds += 1
+        messages.append({'role': 'assistant', 'content': _assistant_content(message.content)})
+        results = []
+        for block in tool_uses:
+            label = tool_label(block.name, block.input)
+            event = {'id': block.id, 'name': block.name, 'label': label}
+            yield 'tool', {**event, 'status': 'start'}
+            outcome = toolbox.execute(block.name, block.input)
+            collected.extend(outcome.sources)
+            yield 'tool', {**event, 'status': 'done', 'detail': outcome.detail}
+
+            result = {'type': 'tool_result', 'tool_use_id': block.id, 'content': outcome.content}
+            if outcome.is_error:
+                result['is_error'] = True
+            results.append(result)
+
+        force_answer = (
+            tool_rounds >= MAX_TOOL_ROUNDS
+            or toolbox.budget_exhausted
+            or clock() - started >= TOOL_DEADLINE_SECONDS
+        )
+        if force_answer:
+            results.append({'type': 'text', 'text': FORCE_ANSWER_NOTE})
+        messages.append({'role': 'user', 'content': results})
+
+    yield 'sources', merge_sources(collected)

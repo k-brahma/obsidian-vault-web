@@ -1,17 +1,19 @@
 """``/api/vault/`` 各エンドポイントのステータスと応答形状を検証する。
 
-Anthropic / OpenAI は呼ばない（``stream_concierge_reply`` などを monkeypatch）。
+Anthropic / OpenAI は呼ばない（Anthropic クライアントを台本どおりに答える偽物へ差し替える）。
 SSE は ``response.streaming_content`` を結合して順序を確認する。
 """
 
 import json
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from django.contrib.auth import get_user_model
 from django.test import Client
 from django.utils import timezone
 
+from vault import ai_service
 from vault import api as vault_api
 from vault.indexer import full_reindex
 from vault.models import ChatMessage, ChatThread, Note, VoiceSession
@@ -29,6 +31,37 @@ def indexed_vault(service):
     """clone 済み vault をインデックスした状態にする。"""
     full_reindex(service, embed=False)
     return service
+
+
+class _FakeAnthropicStream:
+    """``client.messages.stream()`` の代役（1 ラウンド分を台本どおりに返す）。"""
+
+    def __init__(self, texts, tool_uses=()):
+        self.text_stream = iter(texts)
+        blocks = [SimpleNamespace(type='text', text=''.join(texts))] if texts else []
+        blocks += [
+            SimpleNamespace(type='tool_use', id=tool_id, name=name, input=tool_input)
+            for tool_id, name, tool_input in tool_uses
+        ]
+        stop_reason = 'tool_use' if tool_uses else 'end_turn'
+        self._message = SimpleNamespace(content=blocks, stop_reason=stop_reason)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def get_final_message(self):
+        return self._message
+
+
+def _install_fake_anthropic(monkeypatch, settings, *rounds):
+    """ラウンドの台本を順に返す Anthropic クライアントを差し込む。"""
+    settings.ANTHROPIC_API_KEY = 'test-key'
+    queue = list(rounds)
+    client = SimpleNamespace(messages=SimpleNamespace(stream=lambda **kw: queue.pop(0)))
+    monkeypatch.setattr(ai_service.anthropic, 'Anthropic', lambda **kw: client)
 
 
 def _sse_events(response) -> list[dict]:
@@ -296,11 +329,24 @@ class TestVaultApiResolveWikilink:
 
         assert response.status_code == 404
 
-    def test_does_not_resolve_to_csv(self, client, auth_headers, indexed_vault):
-        """wikilink の解決先は `.md` だけで、同名の `.csv` には解決しないことを確認する。"""
+    def test_falls_back_to_csv_when_no_markdown_matches(self, client, auth_headers, indexed_vault):
+        """同名の `.md` が無いときだけ `.csv` へ解決することを確認する（AI の台帳引用用）。"""
         response = client.get('/api/vault/resolve/', {'name': 'ledger'}, **auth_headers)
 
-        assert response.status_code == 404
+        assert response.status_code == 200
+        assert response.json()['path'] == '40_Knowledge/ledger.csv'
+
+    def test_prefers_markdown_over_csv_with_the_same_name(
+        self, client, auth_headers, indexed_vault, user
+    ):
+        """同名の `.md` と `.csv` があるときは `.md` が勝つことを確認する。"""
+        Note.objects.create(
+            user=user, path='90_Archive/ledger.md', title='ledger', content_hash='x'
+        )
+        response = client.get('/api/vault/resolve/', {'name': 'ledger'}, **auth_headers)
+
+        assert response.status_code == 200
+        assert response.json()['path'] == '90_Archive/ledger.md'
 
 
 class TestVaultApiSearchNotes:
@@ -555,16 +601,14 @@ class TestVaultApiDeleteThread:
 
 class TestVaultApiSendChatMessage:
     @pytest.fixture
-    def fake_stream(self, monkeypatch):
-        """Anthropic 呼び出しを固定チャンクに差し替える。"""
-        monkeypatch.setattr(
-            vault_api, 'stream_concierge_reply', lambda system, messages: iter(['回答の', '断片'])
-        )
+    def fake_stream(self, monkeypatch, settings):
+        """Anthropic 呼び出しを、ツールを使わず固定チャンクで答える 1 ラウンドに差し替える。"""
+        _install_fake_anthropic(monkeypatch, settings, _FakeAnthropicStream(['回答の', '断片']))
 
     def test_streams_sources_then_deltas_then_done(
         self, client, auth_headers, user, indexed_vault, fake_stream
     ):
-        """sources → delta → done の順に SSE を流すことを確認する。"""
+        """sources → delta → sources → done の順に SSE を流すことを確認する。"""
         thread = ChatThread.objects.create(user=user, title='')
 
         response = client.post(
@@ -579,7 +623,8 @@ class TestVaultApiSendChatMessage:
         assert response['Content-Type'] == 'text/event-stream'
         assert response['X-Accel-Buffering'] == 'no'
         assert 'sources' in events[0]
-        assert [e['delta'] for e in events[1:-1]] == ['回答の', '断片']
+        assert [e['delta'] for e in events[1:-2]] == ['回答の', '断片']
+        assert 'sources' in events[-2]
         assert events[-1]['done'] is True
 
     def test_saves_user_and_assistant_messages(
@@ -654,11 +699,11 @@ class TestVaultApiSendChatMessage:
     ):
         """AI 呼び出しが失敗したら error イベントで終わることを確認する。"""
 
-        def _boom(system, messages):
+        def _boom(service, thread, question):
             raise RuntimeError('anthropic is down')
             yield  # pragma: no cover
 
-        monkeypatch.setattr(vault_api, 'stream_concierge_reply', _boom)
+        monkeypatch.setattr(vault_api, 'run_concierge', _boom)
         thread = ChatThread.objects.create(user=user, title='')
 
         response = client.post(
@@ -671,6 +716,46 @@ class TestVaultApiSendChatMessage:
         events = _sse_events(response)
         assert 'error' in events[-1]
         assert not thread.messages.filter(role='assistant').exists()
+
+    def test_streams_tool_events_and_saves_the_final_sources(
+        self, client, auth_headers, user, indexed_vault, monkeypatch, settings
+    ):
+        """tool イベントと 2 回目の sources が流れ、2 回目を保存することを確認する。"""
+        _install_fake_anthropic(
+            monkeypatch,
+            settings,
+            _FakeAnthropicStream(
+                ['台帳を読みます。'],
+                [('tu_1', 'read_note', {'path': '40_Knowledge/ledger.csv'})],
+            ),
+            _FakeAnthropicStream(['closed です。']),
+        )
+        thread = ChatThread.objects.create(user=user, title='')
+
+        response = client.post(
+            f'/api/vault/chat/threads/{thread.id}/messages/',
+            data=json.dumps({'message': 'alpha'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        events = _sse_events(response)
+        tools = [e['tool'] for e in events if 'tool' in e]
+        sources = [e['sources'] for e in events if 'sources' in e]
+        assert [(t['id'], t['name'], t['status']) for t in tools] == [
+            ('tu_1', 'read_note', 'start'),
+            ('tu_1', 'read_note', 'done'),
+        ]
+        assert tools[0]['label'] == '読む: 40_Knowledge/ledger.csv'
+        assert len(sources) == 2
+        assert 'sources' in events[0]
+        assert 'sources' in events[-2]
+        assert ('40_Knowledge/ledger.csv', None) in {(s['path'], s['heading']) for s in sources[1]}
+        delta = ''.join(e['delta'] for e in events if 'delta' in e)
+        assert delta == '台帳を読みます。\n\nclosed です。'
+        saved = thread.messages.get(role='assistant')
+        assert saved.sources == sources[1]
+        assert saved.content == delta
 
     def test_returns_404_for_another_users_thread(self, client, auth_headers, indexed_vault, db):
         """他人のスレッドには送信できないことを確認する。"""

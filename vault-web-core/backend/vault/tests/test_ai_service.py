@@ -1,23 +1,41 @@
-"""コンシェルジュのプロンプト組み立てと履歴変換を検証する。
+"""コンシェルジュのプロンプト組み立て・履歴変換・ツールのループを検証する。
 
-Anthropic API は呼ばない（クライアント生成のみ差し替えて確認する）。
+Anthropic API は呼ばない。ループの検証では ``client.messages.stream()`` を
+台本どおりのラウンドを返す偽物に差し替え、ツールは clone 済みの架空 vault
+（``conftest.SEED_NOTES``）に対して実際に実行する。
 """
 
+import copy
+import json
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 
 from vault import ai_service
 from vault.ai_service import (
+    FORCE_ANSWER_NOTE,
     HISTORY_LIMIT,
+    MAX_FINAL_SOURCES,
+    MAX_TOOL_ROUNDS,
+    ROUND_TEXT_SEPARATOR,
+    TOOL_DEADLINE_SECONDS,
     build_concierge_system_prompt,
     build_history_messages,
+    merge_sources,
     public_sources,
     retrieve_sources,
+    run_concierge,
     source_wikilink,
-    stream_concierge_reply,
 )
+from vault.ai_tools import BUDGET_EXHAUSTED_MESSAGE, TOOLS, ConciergeToolbox
+from vault.indexer import full_reindex
 from vault.models import ChatMessage, ChatThread, Note, NoteChunk
+from vault.services import VaultService
+from vault.tests.conftest import make_bare_repo, make_vault_config
+
+#: ユーザー B だけが持つ架空ノート。
+OTHER_ONLY_NOTES = {'40_Knowledge/other-only.md': '# B だけ\n\nB の本文。\n'}
 
 
 class TestAiServiceBuildConciergeSystemPrompt:
@@ -123,7 +141,8 @@ class TestAiServiceBuildHistoryMessages:
         """直近 HISTORY_LIMIT 件だけを渡すことを確認する。"""
         thread = ChatThread.objects.create(user=user, title='t')
         for i in range(HISTORY_LIMIT + 5):
-            ChatMessage.objects.create(thread=thread, role='user', content=str(i))
+            role = 'user' if i % 2 == 0 else 'assistant'
+            ChatMessage.objects.create(thread=thread, role=role, content=str(i))
 
         history = build_history_messages(thread)
 
@@ -135,6 +154,22 @@ class TestAiServiceBuildHistoryMessages:
         thread = ChatThread.objects.create(user=user, title='t')
 
         assert build_history_messages(thread) == []
+
+    def test_merges_consecutive_same_role_and_drops_empty_messages(self, user, db):
+        """失敗した turn が残っていても API が拒否しない形（空なし・role 交互）にすることを確認する。
+
+        Anthropic API は空の本文と同じ role の連続を拒否するため。
+        """
+        thread = ChatThread.objects.create(user=user, title='t')
+        ChatMessage.objects.create(thread=thread, role='user', content='最初の質問')
+        ChatMessage.objects.create(thread=thread, role='assistant', content='   ')
+        ChatMessage.objects.create(thread=thread, role='user', content='言い直し')
+        ChatMessage.objects.create(thread=thread, role='assistant', content='回答')
+
+        assert build_history_messages(thread) == [
+            {'role': 'user', 'content': '最初の質問\n\n言い直し'},
+            {'role': 'assistant', 'content': '回答'},
+        ]
 
 
 class TestAiServiceRetrieveSources:
@@ -174,41 +209,369 @@ class TestAiServiceRetrieveSources:
         assert {s['path'] for s in sources} == {'mine.md'}
 
 
-class TestAiServiceStreamConciergeReply:
-    @pytest.fixture
-    def fake_client(self, monkeypatch, settings):
-        """Anthropic クライアントを差し替え、渡された引数を記録する。"""
-        settings.ANTHROPIC_API_KEY = 'test-key'
-        settings.ANTHROPIC_MODEL = 'claude-test'
-        captured = {}
+def _text(text):
+    return SimpleNamespace(type='text', text=text)
 
-        stream = MagicMock()
-        stream.text_stream = iter(['あ', 'い'])
-        stream.__enter__ = MagicMock(return_value=stream)
-        stream.__exit__ = MagicMock(return_value=False)
 
-        client = MagicMock()
-        client.messages.stream.side_effect = lambda **kwargs: captured.update(kwargs) or stream
+def _tool(tool_id, name, tool_input):
+    return SimpleNamespace(type='tool_use', id=tool_id, name=name, input=tool_input)
+
+
+class _FakeStream:
+    """``client.messages.stream()`` の代役（1 ラウンド分の応答を台本どおりに返す）。"""
+
+    def __init__(self, texts, blocks, stop_reason):
+        self._texts = texts
+        self._message = SimpleNamespace(content=blocks, stop_reason=stop_reason)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    @property
+    def text_stream(self):
+        return iter(self._texts)
+
+    def get_final_message(self):
+        return self._message
+
+
+def _round(*texts, tools=()):
+    """台本の 1 ラウンド。``tools`` があれば ``stop_reason='tool_use'`` で終わる。"""
+    blocks = [_text(''.join(texts))] if texts else []
+    blocks.extend(_tool(*t) for t in tools)
+    return _FakeStream(list(texts), blocks, 'tool_use' if tools else 'end_turn')
+
+
+class _FakeClient:
+    """台本のラウンドを順に返し、各呼び出しの引数をその時点の写しで記録する。"""
+
+    def __init__(self, rounds):
+        self.rounds = list(rounds)
+        self.calls = []
+        self.messages = self
+
+    def stream(self, **kwargs):
+        self.calls.append(copy.deepcopy(kwargs))
+        return self.rounds.pop(0)
+
+
+@pytest.fixture
+def indexed_vault(service):
+    """clone 済み vault をインデックスした状態にする。"""
+    full_reindex(service, embed=False)
+    return service
+
+
+@pytest.fixture
+def other_service(other_user, tmp_path, vault_env):
+    """B 専用のリモートを clone したサービス（A とは別の内容）。"""
+    bare = make_bare_repo(tmp_path, name='other-origin.git', notes=OTHER_ONLY_NOTES)
+    svc = VaultService(make_vault_config(other_user, bare))
+    svc.ensure_repo()
+    return svc
+
+
+@pytest.fixture
+def thread(user, db):
+    """質問を 1 件保存済みのスレッド。"""
+    thread = ChatThread.objects.create(user=user, title='t')
+    ChatMessage.objects.create(thread=thread, role='user', content='zetacell の状態は？')
+    return thread
+
+
+@pytest.fixture
+def use_client(monkeypatch, settings):
+    """台本どおりに応答する Anthropic クライアントを差し込む関数を返す。"""
+    settings.ANTHROPIC_API_KEY = 'test-key'
+    settings.ANTHROPIC_MODEL = 'claude-test'
+
+    def _install(*rounds):
+        client = _FakeClient(rounds)
         monkeypatch.setattr(ai_service.anthropic, 'Anthropic', lambda **kw: client)
-        return captured
+        return client
 
-    def test_yields_text_chunks(self, fake_client):
-        """text_stream の断片をそのまま yield することを確認する。"""
-        assert list(stream_concierge_reply('system', [{'role': 'user', 'content': 'q'}])) == [
-            'あ',
-            'い',
+    return _install
+
+
+def _run(service, thread, **kwargs):
+    return list(run_concierge(service, thread, 'zetacell の状態は？', **kwargs))
+
+
+def _tool_results(call) -> list[dict]:
+    """その呼び出しで送った最後の user 発言（ツール結果）のブロックを返す。"""
+    return call['messages'][-1]['content']
+
+
+class TestAiServiceRunConcierge:
+    def test_emits_events_in_order(self, indexed_vault, thread, use_client):
+        """sources → delta → tool ×4 → 区切り → delta → 最後の sources の順に流すことを確認する。"""
+        use_client(
+            _round('まず探します。', tools=[('tu_1', 'search_vault', {'query': 'zetacell'})]),
+            _round(tools=[('tu_2', 'read_note', {'path': '40_Knowledge/ledger.csv'})]),
+            _round('closed です。'),
+        )
+
+        events = _run(indexed_vault, thread)
+
+        assert [kind for kind, _ in events] == [
+            'sources',
+            'delta',
+            'tool',
+            'tool',
+            'tool',
+            'tool',
+            'delta',
+            'delta',
+            'sources',
+        ]
+        tools = [data for kind, data in events if kind == 'tool']
+        assert [(t['id'], t['name'], t['status']) for t in tools] == [
+            ('tu_1', 'search_vault', 'start'),
+            ('tu_1', 'search_vault', 'done'),
+            ('tu_2', 'read_note', 'start'),
+            ('tu_2', 'read_note', 'done'),
+        ]
+        assert tools[0]['label'] == '検索: zetacell'
+        assert 'detail' not in tools[0]
+        assert tools[1]['detail'].endswith('件')
+        assert tools[2]['label'] == '読む: 40_Knowledge/ledger.csv'
+        deltas = [data for kind, data in events if kind == 'delta']
+        assert deltas == ['まず探します。', ROUND_TEXT_SEPARATOR, 'closed です。']
+
+    def test_reads_notes_through_the_users_service(
+        self, indexed_vault, thread, use_client, monkeypatch
+    ):
+        """read_note は利用者の VaultService を通り、本文がツール結果で AI に渡ることを確認する。"""
+        read_paths = []
+        original = indexed_vault.read_note
+
+        def _spy(path):
+            read_paths.append(path)
+            return original(path)
+
+        monkeypatch.setattr(indexed_vault, 'read_note', _spy)
+        client = use_client(
+            _round(tools=[('tu_1', 'read_note', {'path': '40_Knowledge/ledger.csv'})]),
+            _round('closed です。'),
+        )
+
+        _run(indexed_vault, thread)
+
+        assert read_paths == ['40_Knowledge/ledger.csv']
+        assistant = client.calls[1]['messages'][-2]
+        assert assistant == {
+            'role': 'assistant',
+            'content': [
+                {
+                    'type': 'tool_use',
+                    'id': 'tu_1',
+                    'name': 'read_note',
+                    'input': {'path': '40_Knowledge/ledger.csv'},
+                }
+            ],
+        }
+        result = _tool_results(client.calls[1])[0]
+        assert result['type'] == 'tool_result'
+        assert result['tool_use_id'] == 'tu_1'
+        assert 'is_error' not in result
+        assert json.loads(result['content'])['text'].count('zetacell-item') == 1
+
+    def test_final_sources_merge_initial_searched_and_read_notes(
+        self, indexed_vault, thread, use_client
+    ):
+        """最後の sources に最初の根拠・検索ヒット・通読したノートが重複なく入ることを確認する。"""
+        use_client(
+            _round(tools=[('tu_1', 'search_vault', {'query': 'gamma'})]),
+            _round(tools=[('tu_2', 'read_note', {'path': '40_Knowledge/ledger.csv'})]),
+            _round('答え'),
+        )
+
+        events = _run(indexed_vault, thread)
+
+        first = events[0][1]
+        final = events[-1][1]
+        keys = [(s['path'], s['heading']) for s in final]
+        assert final[: len(first)] == first
+        assert len(keys) == len(set(keys))
+        assert ('40_Knowledge/ledger.csv', None) in keys
+        assert '40_Knowledge/sample.md' in {path for path, _ in keys}
+        assert all(set(s) == {'path', 'title', 'heading', 'github_url'} for s in final)
+
+    def test_no_separator_when_earlier_rounds_had_no_text(
+        self, indexed_vault, thread, use_client
+    ):
+        """前のラウンドに文章が無ければ区切りを挟まないことを確認する。"""
+        use_client(
+            _round(tools=[('tu_1', 'list_dir', {})]),
+            _round('一覧を見ました。', '以上です。'),
+        )
+
+        deltas = [data for kind, data in _run(indexed_vault, thread) if kind == 'delta']
+
+        assert deltas == ['一覧を見ました。', '以上です。']
+
+    def test_passes_model_system_tools_and_history(self, indexed_vault, thread, use_client):
+        """モデル・system・ツール定義・履歴を渡し、通常はツールを禁止しないことを確認する。"""
+        client = use_client(_round('答え'))
+
+        _run(indexed_vault, thread)
+
+        call = client.calls[0]
+        assert call['model'] == 'claude-test'
+        assert call['max_tokens'] == ai_service.MAX_TOKENS
+        assert call['tools'] == TOOLS
+        assert 'tool_choice' not in call
+        assert '## 根拠ノート' in call['system']
+        assert call['messages'] == [{'role': 'user', 'content': 'zetacell の状態は？'}]
+
+    def test_forces_an_answer_after_the_round_cap(self, indexed_vault, thread, use_client):
+        """ツールのラウンドが上限に達したら、ツールを禁止した最終ラウンドで答えさせることを確認する。"""
+        rounds = [
+            _round(tools=[(f'tu_{i}', 'list_dir', {})]) for i in range(MAX_TOOL_ROUNDS)
+        ]
+        client = use_client(*rounds, _round('ここまでの情報で答えます。'))
+
+        events = _run(indexed_vault, thread)
+
+        assert len(client.calls) == MAX_TOOL_ROUNDS + 1
+        assert all('tool_choice' not in c for c in client.calls[:-1])
+        assert client.calls[-1]['tool_choice'] == {'type': 'none'}
+        assert _tool_results(client.calls[-1])[-1] == {'type': 'text', 'text': FORCE_ANSWER_NOTE}
+        assert [d for k, d in events if k == 'delta'] == ['ここまでの情報で答えます。']
+        assert events[-1][0] == 'sources'
+
+    def test_final_round_ignores_further_tool_calls(self, indexed_vault, thread, use_client):
+        """最終ラウンドの応答がツールを求めても実行せずに終えることを確認する。"""
+        rounds = [
+            _round(tools=[(f'tu_{i}', 'list_dir', {})]) for i in range(MAX_TOOL_ROUNDS + 1)
+        ]
+        client = use_client(*rounds)
+
+        events = _run(indexed_vault, thread)
+
+        assert len(client.calls) == MAX_TOOL_ROUNDS + 1
+        assert sum(1 for k, _ in events if k == 'tool') == MAX_TOOL_ROUNDS * 2
+
+    def test_forces_an_answer_when_the_output_budget_runs_out(
+        self, indexed_vault, thread, use_client, monkeypatch
+    ):
+        """ツール出力の合計が上限に達したら、その旨を返して次のラウンドで答えさせることを確認する。"""
+        monkeypatch.setattr(
+            ai_service, 'ConciergeToolbox', lambda service: ConciergeToolbox(service, 50)
+        )
+        client = use_client(
+            _round(tools=[('tu_1', 'read_note', {'path': '40_Knowledge/sample.md'})]),
+            _round('答え'),
+        )
+
+        events = _run(indexed_vault, thread)
+
+        results = _tool_results(client.calls[1])
+        assert results[0]['content'] == BUDGET_EXHAUSTED_MESSAGE
+        assert results[0]['is_error'] is True
+        assert results[-1]['text'] == FORCE_ANSWER_NOTE
+        assert client.calls[1]['tool_choice'] == {'type': 'none'}
+        assert ('40_Knowledge/sample.md', None) not in {
+            (s['path'], s['heading']) for s in events[-1][1]
+        }
+
+    def test_forces_an_answer_after_the_deadline(self, indexed_vault, thread, use_client):
+        """経過時間が TOOL_DEADLINE_SECONDS を超えたら次のラウンドで答えさせることを確認する。"""
+        ticks = iter([0.0, TOOL_DEADLINE_SECONDS + 1])
+        client = use_client(
+            _round(tools=[('tu_1', 'list_dir', {})]),
+            _round('答え'),
+        )
+
+        _run(indexed_vault, thread, clock=lambda: next(ticks))
+
+        assert client.calls[1]['tool_choice'] == {'type': 'none'}
+        assert _tool_results(client.calls[1])[-1]['text'] == FORCE_ANSWER_NOTE
+
+    def test_invalid_path_becomes_an_error_tool_result(self, indexed_vault, thread, use_client):
+        """VaultPathError は例外にならず is_error のツール結果として AI に返ることを確認する。"""
+        client = use_client(
+            _round(tools=[('tu_1', 'read_note', {'path': '../outside.md'})]),
+            _round('読めませんでした。'),
+        )
+
+        events = _run(indexed_vault, thread)
+
+        result = _tool_results(client.calls[1])[0]
+        assert result['is_error'] is True
+        assert 'tool_choice' not in client.calls[1]
+        done = [d for k, d in events if k == 'tool' and d['status'] == 'done']
+        assert done[0]['detail'] == '不正なパス'
+        assert events[-1][0] == 'sources'
+
+    def test_cannot_read_another_users_note(
+        self, indexed_vault, other_service, thread, use_client
+    ):
+        """B だけが持つノートは A のスレッドのツールからは読めないことを確認する。"""
+        path = '40_Knowledge/other-only.md'
+        assert other_service.read_note(path)
+        client = use_client(
+            _round(tools=[('tu_1', 'read_note', {'path': path})]),
+            _round('見つかりません。'),
+        )
+
+        events = _run(indexed_vault, thread)
+
+        result = _tool_results(client.calls[1])[0]
+        assert result['is_error'] is True
+        assert 'B の本文' not in result['content']
+        assert path not in {s['path'] for s in events[-1][1]}
+
+    def test_continues_without_sources_when_retrieval_fails(
+        self, indexed_vault, thread, use_client, monkeypatch
+    ):
+        """最初の検索が失敗しても根拠なしで回答を続けることを確認する。"""
+
+        def _boom(service, query, limit):
+            raise RuntimeError('search backend down')
+
+        monkeypatch.setattr(ai_service, 'hybrid_search', _boom)
+        use_client(_round('答え'))
+
+        events = _run(indexed_vault, thread)
+
+        assert events[0] == ('sources', [])
+        assert events[1] == ('delta', '答え')
+
+    def test_propagates_api_failures(self, indexed_vault, thread, use_client):
+        """Anthropic API の失敗は呼び出し側（API 層）へ送出することを確認する。"""
+        client = use_client()
+        client.stream = MagicMock(side_effect=RuntimeError('anthropic is down'))
+
+        with pytest.raises(RuntimeError):
+            _run(indexed_vault, thread)
+
+
+class TestAiServiceMergeSources:
+    def test_dedupes_by_path_and_heading_keeping_order(self):
+        """path + heading で重複を除き、先に出た順を保つことを確認する。"""
+        sources = [
+            {'path': 'a.md', 'heading': '## x'},
+            {'path': 'a.md', 'heading': None},
+            {'path': 'a.md', 'heading': '## x'},
+            {'path': 'b.md', 'heading': None},
+            {'path': 'a.md'},
         ]
 
-    def test_passes_model_system_and_messages(self, fake_client):
-        """モデル・system・messages を API に渡すことを確認する。"""
-        messages = [{'role': 'user', 'content': 'q'}]
+        assert merge_sources(sources) == [
+            {'path': 'a.md', 'heading': '## x'},
+            {'path': 'a.md', 'heading': None},
+            {'path': 'b.md', 'heading': None},
+        ]
 
-        list(stream_concierge_reply('system prompt', messages))
+    def test_caps_the_number_of_sources(self):
+        """MAX_FINAL_SOURCES 件で打ち切ることを確認する。"""
+        sources = [{'path': f'{i}.md', 'heading': None} for i in range(MAX_FINAL_SOURCES + 5)]
 
-        assert fake_client['model'] == 'claude-test'
-        assert fake_client['system'] == 'system prompt'
-        assert fake_client['messages'] == messages
-        assert fake_client['max_tokens'] == ai_service.MAX_TOKENS
+        assert len(merge_sources(sources)) == MAX_FINAL_SOURCES
 
 
 class TestAiServiceBuildClient:

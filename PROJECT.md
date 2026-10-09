@@ -271,7 +271,7 @@ vault-web/
 
 | 機能 | エンドポイント | 備考 |
 |---|---|---|
-| AI 相談（RAG） | `POST /api/vault/chat/threads/{id}/messages/` | SSE。最初に `sources`、続いて `delta`。読むだけ（副作用なし） |
+| AI 相談（RAG） | `POST /api/vault/chat/threads/{id}/messages/` | SSE。最初の検索結果を手がかりに、AI が読み取り専用ツール（`search_vault` / `read_note` / `list_dir`）で必要なだけ調べてから答える（8 ラウンド・150 秒・ツール出力 6 万字で打ち切り）。イベントは `sources` → `tool` / `delta` → `sources`（AI が見た根拠をまとめたもの。これを保存）→ `done`（API_CONTRACT §5）。読むだけ（副作用なし） |
 | 読み上げ（TTS） | `POST /api/vault/chat/threads/{id}/messages/{message_id}/speech/` | ElevenLabs。発言ごとに 1 回だけ合成し `ChatMessage.audio`（非公開ストレージ）に保存、以後はそれを返す。`ELEVENLABS_API_KEY` が空なら無効 |
 | 残クレジット | `GET /api/vault/voice/credits/` | ElevenLabs の `GET /v1/user/subscription` をその場で読み、`tier` / `used` / `limit` / `remaining` / `resets_at` を返す。**キャッシュしない**（会話直後に「今ので何クレジット減ったか」を見るため、古い値を返さない）。値はサーバの `ELEVENLABS_API_KEY` の枠なので全利用者に同じ。vault 未設定でも返す。レート制限は `THROTTLE_VAULT_CREDITS_RATE`（PROD 既定 `30/m`） |
 | 音声対話 | `POST /api/vault/voice/sessions/` + `POST /api/vault/voice/tools/search/` | ElevenLabs Agents（Conversational AI）。音声認識・回答生成・発話は Agent 側。backend は接続トークンの発行と、Agent の検索ツールの Webhook だけを担う。3 つの設定（`ELEVENLABS_API_KEY` / `ELEVENLABS_AGENT_ID` / `VOICE_TOOL_SECRET`）がそろって有効。会話は分単位の課金なので、「中断」は接続を切り、利用者の無音が `VOICE_SILENCE_END_CALL_SECONDS` 秒続いたら Agent 側で会話を終える（API_CONTRACT §5b） |
