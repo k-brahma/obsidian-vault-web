@@ -880,25 +880,34 @@ class VaultService:
         if not before or not after or before == after:
             return [], []
 
-        result = self._run_git(['diff', '--name-status', before, after], check=False)
+        # -z なしだと非 ASCII のパスが "30_Areas/\343\202..." と引用・エスケープされ、
+        # 日本語名のノートが .md 判定に落ちて黙って索引から漏れる
+        result = self._run_git(['diff', '--name-status', '-z', before, after], check=False)
         if result.returncode != 0:
             return [], []
 
         changed: list[str] = []
         removed: list[str] = []
-        for line in result.stdout.splitlines():
-            parts = line.split('\t')
-            if len(parts) < 2:
-                continue
-            status = parts[0]
+        # -z の出力は「status NUL path NUL」。rename / copy だけ path が 2 つ続く
+        fields = result.stdout.split('\0')
+        i = 0
+        while i < len(fields) and fields[i]:
+            status = fields[i]
             # rename (R100) は「旧パス削除 + 新パス追加」として扱う
-            if status.startswith('R') and len(parts) >= 3:
-                if self._is_indexable(parts[1]):
-                    removed.append(parts[1])
-                if self._is_indexable(parts[2]):
-                    changed.append(parts[2])
+            if status.startswith(('R', 'C')):
+                if i + 2 >= len(fields):
+                    break
+                old, new = fields[i + 1], fields[i + 2]
+                i += 3
+                if status.startswith('R') and self._is_indexable(old):
+                    removed.append(old)
+                if self._is_indexable(new):
+                    changed.append(new)
                 continue
-            path = parts[-1]
+            if i + 1 >= len(fields):
+                break
+            path = fields[i + 1]
+            i += 2
             if not self._is_indexable(path):
                 continue
             if status.startswith('D'):

@@ -406,6 +406,22 @@ class TestVaultServiceChangedMdPaths:
         assert '00_Inbox/added.md' in changed
         assert '00_Inbox/keep.md' in removed
 
+    def test_handles_non_ascii_and_renamed_paths(self, service):
+        """日本語名の追加・rename も拾うことを確認する（git の引用エスケープ対策）。"""
+        before, _ = service.head_info()
+        (service.clone_dir / '30_Areas').mkdir(exist_ok=True)
+        (service.clone_dir / '30_Areas' / '職務経歴書（英語）.md').write_text('# 新規\n', encoding='utf-8')
+        service._run_git(['mv', '00_Inbox/keep.md', '00_Inbox/残す.md'])
+        service._run_git(['add', '-A'])
+        service._run_git(['commit', '-m', 'japanese names'], for_commit=True)
+        after, _ = service.head_info()
+
+        changed, removed = service.changed_md_paths(before, after)
+
+        assert '30_Areas/職務経歴書（英語）.md' in changed
+        assert '00_Inbox/残す.md' in changed
+        assert '00_Inbox/keep.md' in removed
+
     def test_ignores_excluded_and_non_markdown(self, service):
         """除外ディレクトリと非 Markdown の変更は無視することを確認する。"""
         before, _ = service.head_info()
