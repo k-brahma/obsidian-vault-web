@@ -32,6 +32,11 @@
   /** @type {HTMLAudioElement | null} */
   let player = null
 
+  // 発言のコピー（zen-mentor の chat と同じく Markdown の原文を入れる）
+  let copiedId = $state(/** @type {string | number | null} */ (null))
+  /** @type {ReturnType<typeof setTimeout> | undefined} */
+  let copiedTimer
+
   onMount(async () => {
     try {
       autoSpeak = localStorage.getItem(AUTO_SPEAK_KEY) === '1'
@@ -49,6 +54,7 @@
     else handleError(threadResult.reason, '相談を読み込めませんでした。')
   })
   onDestroy(() => {
+    clearTimeout(copiedTimer)
     stopSpeaking()
     for (const url of audioUrls.values()) URL.revokeObjectURL(url)
     audioUrls.clear()
@@ -104,6 +110,16 @@
       else error = getVaultError(reason, '読み上げに失敗しました。')
     } finally {
       loadingSpeechId = null
+    }
+  }
+  async function copyMessage(item) {
+    try {
+      await navigator.clipboard.writeText(item.content)
+      copiedId = item.id
+      clearTimeout(copiedTimer)
+      copiedTimer = setTimeout(() => (copiedId = null), 1500)
+    } catch {
+      error = 'コピーできませんでした。'
     }
   }
   function markAudioSaved(messageId) {
@@ -269,17 +285,23 @@
                 <summary>調べた手順（{item.activity.length}件）</summary>
                 <ul class="activity">{@render activityLines(item.activity)}</ul>
               </details>{/if}{/if}
-          {#if speechEnabled && speechId(item) !== null}{@const id = speechId(item)}
-            <div class="speech">
+          {#if !item.streaming && item.content}{@const id = speechEnabled ? speechId(item) : null}
+            <div class="message-actions">
               <button
                 type="button"
-                class:active={speakingId === id}
-                disabled={loadingSpeechId !== null && loadingSpeechId !== id}
-                aria-pressed={speakingId === id}
-                onclick={() => speak(id)}
-                >{#if loadingSpeechId === id}音声を生成中…{:else if speakingId === id}■ 停止{:else}🔊
-                  {item.has_audio ? '再生' : '読み上げ'}{/if}</button
-              >
+                class:done={copiedId === item.id}
+                aria-label={item.role === 'user' ? '質問をコピー' : '回答をコピー'}
+                onclick={() => copyMessage(item)}
+                >{copiedId === item.id ? '✓ コピーしました' : '⧉ コピー'}</button
+              >{#if id !== null}<button
+                  type="button"
+                  class:active={speakingId === id}
+                  disabled={loadingSpeechId !== null && loadingSpeechId !== id}
+                  aria-pressed={speakingId === id}
+                  onclick={() => speak(id)}
+                  >{#if loadingSpeechId === id}音声を生成中…{:else if speakingId === id}■ 停止{:else}🔊
+                    {item.has_audio ? '再生' : '読み上げ'}{/if}</button
+                >{/if}
             </div>{/if}
           {#if item.role === 'assistant' && item.sources?.length}<div class="sources">
               <strong>根拠</strong>{#each item.sources as source}<a
@@ -369,10 +391,15 @@
     background: white;
     cursor: pointer;
   }
-  .speech {
+  .message-actions {
+    display: flex;
+    gap: 0.4rem;
     padding: 0.4rem 0.25rem 0;
   }
-  .speech button {
+  .user .message-actions {
+    justify-content: flex-end;
+  }
+  .message-actions button {
     border: 1px solid #c7d2fe;
     border-radius: 0.4rem;
     padding: 0.25rem 0.6rem;
@@ -382,12 +409,17 @@
     font-size: 0.73rem;
     cursor: pointer;
   }
-  .speech button.active {
+  .message-actions button.done {
+    border-color: #a7f3d0;
+    background: #ecfdf5;
+    color: #047857;
+  }
+  .message-actions button.active {
     background: #4f46e5;
     border-color: #4f46e5;
     color: white;
   }
-  .speech button:disabled {
+  .message-actions button:disabled {
     opacity: 0.5;
     cursor: default;
   }
