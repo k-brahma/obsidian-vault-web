@@ -4,6 +4,7 @@ ElevenLabs には接続しない（``httpx.MockTransport`` で応答を差し替
 """
 
 import json
+import logging
 
 import httpx
 import pytest
@@ -121,6 +122,17 @@ def elevenlabs(settings, monkeypatch):
     return Recorder
 
 
+@pytest.fixture
+def vault_log(caplog, monkeypatch):
+    """``vault`` ロガーの INFO を caplog で拾えるようにする。
+
+    settings の LOGGING で ``propagate`` を切っているので、テストの間だけ戻す。
+    """
+    monkeypatch.setattr(logging.getLogger('vault'), 'propagate', True)
+    caplog.set_level(logging.INFO, logger='vault')
+    return caplog
+
+
 class TestSpeechServiceSynthesizeSpeech:
     def test_raises_when_not_configured(self, settings):
         """API キーが無ければ HTTP を送らずに例外にすることを確認する。"""
@@ -140,6 +152,30 @@ class TestSpeechServiceSynthesizeSpeech:
         assert request.url.params['output_format'] == 'mp3_44100_128'
         assert request.headers['xi-api-key'] == 'xi-test'
         assert json.loads(request.content) == {'text': 'こんにちは', 'model_id': 'model-1'}
+
+    def test_logs_credit_cost_from_response_header(self, elevenlabs, vault_log):
+        """消費クレジット（``character-cost``）をモデル・文字数と一緒にログへ残すことを確認する。"""
+        elevenlabs.respond = staticmethod(
+            lambda request: httpx.Response(
+                200,
+                content=b'ID3audio',
+                headers={'character-cost': '101', 'request-id': 'req-1'},
+            )
+        )
+
+        synthesize_speech('こんにちは')
+
+        assert (
+            'elevenlabs tts: credits=101 model=model-1 voice=voice-1 '
+            'chars=5 bytes=8 request_id=req-1'
+        ) in vault_log.text
+
+    def test_logs_unknown_credit_cost_without_header(self, elevenlabs, vault_log):
+        """ヘッダが無くても合成は成功し、ログには unknown と残すことを確認する。"""
+        audio = synthesize_speech('こんにちは')
+
+        assert audio == b'ID3audio'
+        assert 'credits=unknown' in vault_log.text
 
     def test_raises_on_http_error(self, elevenlabs):
         """ElevenLabs が 4xx / 5xx を返したら例外にすることを確認する。"""

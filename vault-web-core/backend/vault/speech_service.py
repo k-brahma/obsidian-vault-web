@@ -21,6 +21,12 @@ OUTPUT_FORMAT = 'mp3_44100_128'
 AUDIO_CONTENT_TYPE = 'audio/mpeg'
 AUDIO_SUFFIX = '.mp3'
 
+#: ElevenLabs がその合成で消費したクレジットを返す応答ヘッダ。
+CREDIT_COST_HEADER = 'character-cost'
+
+#: ElevenLabs の問い合わせ用 ID を返す応答ヘッダ。
+REQUEST_ID_HEADER = 'request-id'
+
 #: 接続 / 読み出しのタイムアウト（秒）。読み出しは合成全体に掛かる。
 REQUEST_TIMEOUT = httpx.Timeout(10.0, read=120.0)
 
@@ -143,4 +149,13 @@ def synthesize_speech(text: str) -> bytes:
     if not response.content:
         logger.error('elevenlabs returned an empty body')
         raise SpeechSynthesisError('ElevenLabs returned no audio')
+    logger.info(
+        'elevenlabs tts: credits=%s model=%s voice=%s chars=%d bytes=%d request_id=%s',
+        response.headers.get(CREDIT_COST_HEADER, 'unknown'),
+        settings.ELEVENLABS_MODEL_ID,
+        settings.ELEVENLABS_VOICE_ID,
+        len(text),
+        len(response.content),
+        response.headers.get(REQUEST_ID_HEADER, '-'),
+    )
     return response.content
