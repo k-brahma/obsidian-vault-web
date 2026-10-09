@@ -375,7 +375,7 @@ FIELD_ENCRYPTION_KEY=...      # Fernet key（MFA secret と Deploy Key の暗号
 
 **課金の目安（2026-09-10 実測）**: 会話は分単位でクレジットを消費し、**約 730 クレジット/分**だった（質問 1 往復で 400〜700）。無料プランは 10,000 クレジット/月なので実質 13 分ほどで尽きる。放置対策として `VOICE_MAX_DURATION_SECONDS`（会話全体の上限）と `VOICE_SILENCE_END_CALL_SECONDS`（無音での自動終了）を必ず入れておく。frontend の「中断」も接続を切る実装にしてある（切っている間は課金されない）。
 
-任意設定: `VOICE_SESSION_TTL_MINUTES`（既定 30）、`VOICE_TOOL_RESULT_LIMIT`（既定 5）、`VOICE_TOOL_EXCERPT_CHARS`（既定 400）、`VOICE_AGENT_LLM`（既定 `gemini-2.5-flash`）、`VOICE_MAX_DURATION_SECONDS`（既定 300。会話は分単位の課金なので必ず上限を置く）、`VOICE_TURN_TIMEOUT_SECONDS`（既定 300。黙っていても Agent が呼びかけない間隔）、`VOICE_SILENCE_END_CALL_SECONDS`（既定 90。無音が続いたら会話を終える）、`VOICE_AGENT_MAX_TOKENS`（既定 400）、`THROTTLE_VAULT_VOICE_RATE`（PROD 既定 `10/m`）、`THROTTLE_VAULT_CREDITS_RATE`（残クレジット参照。PROD 既定 `30/m`）。
+任意設定: `VOICE_SESSION_TTL_MINUTES`（既定 30）、`VOICE_TOOL_RESULT_LIMIT`（既定 5）、`VOICE_TOOL_EXCERPT_CHARS`（既定 400）、`VOICE_AGENT_LLM`（既定 `gemini-2.5-flash`）、`VOICE_MAX_DURATION_SECONDS`（既定 300。会話は分単位の課金なので必ず上限を置く）、`VOICE_TURN_TIMEOUT_SECONDS`（既定 300。黙っていても Agent が呼びかけない間隔）、`VOICE_SILENCE_END_CALL_SECONDS`（既定 90。無音が続いたら会話を終える）、`VOICE_AGENT_MAX_TOKENS`（既定 1500。思考トークンもこの枠を使う）、`VOICE_AGENT_THINKING_BUDGET`（既定 0 = Gemini の思考なし。考えさせると返答が途中で切れる）、`THROTTLE_VAULT_VOICE_RATE`（PROD 既定 `10/m`）、`THROTTLE_VAULT_CREDITS_RATE`（残クレジット参照。PROD 既定 `30/m`）。
 
 Agent・検索ツール・workspace secret はコマンドで作る（名前で探して無ければ作り、あれば更新するので何度実行してもよい）:
 

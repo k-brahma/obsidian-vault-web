@@ -424,9 +424,14 @@ VOICE_TOOL_RESULT_LIMIT = config('VOICE_TOOL_RESULT_LIMIT', default=5, cast=int)
 VOICE_TOOL_EXCERPT_CHARS = config('VOICE_TOOL_EXCERPT_CHARS', default=400, cast=int)
 # Agent が使う LLM（ElevenLabs 側の課金に乗る）。安く速いものを既定にする。
 VOICE_AGENT_LLM = config('VOICE_AGENT_LLM', default='gemini-2.5-flash')
-# Agent の 1 回の返答のトークン上限。声で聞ける長さ（2〜3 文）に収める保険で、
-# 本文の長さは system prompt で指示する。LLM のトークン課金の上限にもなる。
-VOICE_AGENT_MAX_TOKENS = config('VOICE_AGENT_MAX_TOKENS', default=400, cast=int)
+# Agent の 1 回の返答のトークン上限。本文の長さは system prompt で指示し、これは
+# 暴走したときの保険（LLM のトークン課金の上限にもなる）。以前の既定 400 では、
+# gemini-2.5-flash の思考トークンがこの枠を食い、話す文が 30 字ほどで切れた
+# （2026-10-09 の会話記録で出力 396/400）。
+VOICE_AGENT_MAX_TOKENS = config('VOICE_AGENT_MAX_TOKENS', default=1500, cast=int)
+# Agent の LLM が答える前に考えるトークン数（Gemini 2.5 系の thinking）。0 で考えない。
+# 思考は出力トークンの枠を使うので、短い会話の返答では切れる原因にしかならない。
+VOICE_AGENT_THINKING_BUDGET = config('VOICE_AGENT_THINKING_BUDGET', default=0, cast=int)
 # 利用者が黙っているときに Agent が「まだいらっしゃいますか」と呼びかけるまでの秒数。
 # ElevenLabs の既定 7 秒だと、考えている間や「中断」中に何度も呼びかけてくる。
 VOICE_TURN_TIMEOUT_SECONDS = config('VOICE_TURN_TIMEOUT_SECONDS', default=300, cast=int)

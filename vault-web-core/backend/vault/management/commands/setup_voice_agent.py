@@ -229,6 +229,9 @@ def build_agent_body(tool_id: str, llm: str, voice_id: str) -> dict:
                     'llm': llm,
                     'temperature': AGENT_TEMPERATURE,
                     'max_tokens': settings.VOICE_AGENT_MAX_TOKENS,
+                    # 思考トークンは max_tokens の枠を食い、返答が途中で切れる
+                    # （VOICE_AGENT_THINKING_BUDGET の説明）
+                    'thinking_budget': settings.VOICE_AGENT_THINKING_BUDGET,
                     'tool_ids': [tool_id],
                 },
             },

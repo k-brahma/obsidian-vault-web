@@ -378,6 +378,16 @@ class TestSetupVoiceAgentBuildAgentBody:
 
         assert prompt['max_tokens'] == 123
 
+    def test_passes_the_thinking_budget(self, voice_settings, settings):
+        """LLM の思考トークン数を settings から Agent に渡すことを確認する。"""
+        settings.VOICE_AGENT_THINKING_BUDGET = 0
+
+        prompt = build_agent_body('tool-1', 'gemini-2.5-flash', 'voice-1')['conversation_config'][
+            'agent'
+        ]['prompt']
+
+        assert prompt['thinking_budget'] == 0
+
     def test_prompt_instructs_the_agent_to_search_first(self, voice_settings):
         """system prompt が search_vault を先に呼ぶよう指示していることを確認する。"""
         prompt = build_agent_body('tool-1', 'gemini-2.5-flash', 'voice-1')['conversation_config'][
