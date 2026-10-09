@@ -378,6 +378,12 @@ class TestSetupVoiceAgentBuildAgentBody:
 
         assert prompt['max_tokens'] == 123
 
+    def test_waits_long_enough_for_a_slow_search(self, voice_settings):
+        """検索 Webhook の応答を 45 秒待つ設定でツールを作ることを確認する。"""
+        config = build_tool_config('https://example.com/hook/', 'secret-1')
+
+        assert config['response_timeout_secs'] == 45
+
     def test_passes_the_thinking_budget(self, voice_settings, settings):
         """LLM の思考トークン数を settings から Agent に渡すことを確認する。"""
         settings.VOICE_AGENT_THINKING_BUDGET = 0

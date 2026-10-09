@@ -33,8 +33,10 @@ TOOL_DESCRIPTION = (
 #: ``query`` の説明（LLM がここから値を作る）。
 QUERY_DESCRIPTION = "Search query in the user's language. Use the key nouns from the question."
 
-#: Webhook の応答を待つ時間（秒）。検索は DB だけなので既定の 20 秒で足りる。
-TOOL_RESPONSE_TIMEOUT_SECS = 20
+#: Webhook の応答を待つ時間（秒）。本番（2 コア・2GB の共有サーバ）では普段でも
+#: 11 秒ほどかかり、同じサーバで build が走ると 30 秒を超えて既定の 20 秒では 504 に
+#: なった（2026-10-09）。待つ間も Agent は「調べてみますね」と先に話している。
+TOOL_RESPONSE_TIMEOUT_SECS = 45
 
 #: Agent の返答の揺れを抑える（ノートの内容を作り話にしないため低め）。
 AGENT_TEMPERATURE = 0.3
