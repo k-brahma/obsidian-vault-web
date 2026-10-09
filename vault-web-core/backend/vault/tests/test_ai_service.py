@@ -156,7 +156,7 @@ class TestAiServiceBuildHistoryMessages:
         assert build_history_messages(thread) == []
 
     def test_merges_consecutive_same_role_and_drops_empty_messages(self, user, db):
-        """失敗した turn が残っていても API が拒否しない形（空なし・role 交互）にすることを確認する。
+        """失敗した turn が残っていても API に通る形（空なし・role 交互）にすることを確認する。
 
         Anthropic API は空の本文と同じ role の連続を拒否するため。
         """
