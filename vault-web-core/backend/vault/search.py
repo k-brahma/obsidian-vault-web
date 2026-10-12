@@ -305,7 +305,12 @@ def hybrid_search(service, q: str, limit: int = 20) -> list[dict]:
     """キーワード検索と意味検索をチャンク単位の RRF で融合して返す。
 
     RRF を使う理由は、キーワードのヒット数と cosine 距離という尺度の違う 2 つを
-    正規化なしに合成できるため。融合はチャンク id で行い、並べたあとに
+    正規化なしに合成できるため。ただし並びは **キーワードに一致したチャンクを
+    先に** し、意味検索だけで拾ったチャンクはその後ろに置く（それぞれの中では
+    RRF の得点順）。日付や固有名詞の質問では意味検索側に無関係なノートが
+    並びやすく、素の RRF だと両者が交互に出て、台帳の一致行が上位から押し出された
+    ため（2026-10-12 の実例）。キーワードの一致が ``limit`` に満たないときだけ
+    意味検索だけの結果が埋める。融合はチャンク id で行い、並べたあとに
     :func:`cap_per_note` でノートごとの上限（CSV は無制限、Markdown は
     :data:`MAX_CHUNKS_PER_NOTE`）をかける。同じ ``path`` が見出し違いで複数回
     現れうる。``score`` は表示用に最大値 1.0 へ正規化する。
@@ -337,8 +342,12 @@ def hybrid_search(service, q: str, limit: int = 20) -> list[dict]:
     if not scores:
         return []
 
-    ordered = sorted(chunks.values(), key=lambda c: (-scores[c.id], c.note.path, c.ordinal))
-    top = scores[ordered[0].id]
+    keyword_ids = {item['chunk'].id for item in keyword}
+    ordered = sorted(
+        chunks.values(),
+        key=lambda c: (c.id not in keyword_ids, -scores[c.id], c.note.path, c.ordinal),
+    )
+    top = max(scores.values())
 
     terms = build_terms(q)
     results = []

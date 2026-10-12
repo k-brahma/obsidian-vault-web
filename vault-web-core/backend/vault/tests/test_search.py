@@ -531,6 +531,27 @@ class TestSearchHybridSearch:
         assert results[0]['path'] == '10_Daily/beta.md'
         assert {r['path'] for r in results} >= {'10_Daily/beta.md', '40_Knowledge/gamma/deep.md'}
 
+    def test_keyword_hits_rank_above_semantic_only_hits(
+        self, indexed_notes, indexing_service, monkeypatch
+    ):
+        """意味検索だけで拾ったチャンクは、キーワード一致のチャンクの後ろに来る。"""
+        gamma_chunk = NoteChunk.objects.get(note=indexed_notes['gamma'])
+        monkeypatch.setattr(
+            search_module,
+            'semantic_search',
+            lambda scope, q, limit=20: [{'chunk': gamma_chunk, 'rank': 0}],
+        )
+
+        results = hybrid_search(indexing_service, 'alpha')
+
+        # 意味検索の 1 位でも、キーワード一致（alpha）の各ノートの 1 件目より下に置かれる
+        # （cap_per_note の round-robin で、alpha の 2 件目はさらに後ろに回りうる）
+        paths = [r['path'] for r in results]
+        gamma_at = paths.index('40_Knowledge/gamma/deep.md')
+        assert gamma_at > 0
+        assert all('alpha' in (r['content'] + r['title']).lower() for r in results[:gamma_at])
+        assert all(r['path'] != '40_Knowledge/gamma/deep.md' for r in results[:gamma_at])
+
     def test_includes_semantic_only_notes(self, indexed_notes, indexing_service, monkeypatch):
         """キーワードで拾えないノートも意味検索経由で入ることを確認する。"""
         gamma_chunk = NoteChunk.objects.get(note=indexed_notes['gamma'])
