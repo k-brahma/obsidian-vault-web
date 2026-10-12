@@ -367,14 +367,17 @@ def _resolve_note_with_suffix(user, name: str, suffix: str) -> Note | None:
     if by_title:
         return min(by_title, key=lambda n: (n.path.count('/'), n.path))
 
+    # ``[[40_Knowledge/AI/skills]]`` のようにフォルダ付きで書かれた link は、
+    # vault root からのパス、またはフォルダ境界で切れた末尾パスとして照合する
+    # （``Knowledge/skills`` のようにフォルダ名の途中からは一致させない）。
     lowered = f'{name.lower()}{suffix}'
-    by_filename = [
+    by_path = [
         note
         for note in owned.filter(path__iendswith=f'{name}{suffix}')
-        if note.path.rsplit('/', 1)[-1].lower() == lowered
+        if note.path.lower() == lowered or note.path.lower().endswith(f'/{lowered}')
     ]
-    if by_filename:
-        return min(by_filename, key=lambda n: (n.path.count('/'), n.path))
+    if by_path:
+        return min(by_path, key=lambda n: (n.path.count('/'), n.path))
     return None
 
 

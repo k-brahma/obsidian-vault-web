@@ -302,6 +302,21 @@ class TestVaultApiResolveWikilink:
         assert response.status_code == 200
         assert response.json()['path'] == '00_Inbox/keep.md'
 
+    def test_resolves_by_folder_path(self, client, auth_headers, indexed_vault):
+        """フォルダ付きで書かれた link（``[[40_Knowledge/sample]]``）を解決できることを確認する。"""
+        response = client.get(
+            '/api/vault/resolve/', {'name': '40_Knowledge/sample'}, **auth_headers
+        )
+
+        assert response.status_code == 200
+        assert response.json()['path'] == '40_Knowledge/sample.md'
+
+    def test_folder_path_must_start_at_a_folder_boundary(self, client, auth_headers, indexed_vault):
+        """フォルダ名の途中から始まる末尾パス（``Knowledge/sample``）は解決しないことを確認する。"""
+        response = client.get('/api/vault/resolve/', {'name': 'Knowledge/sample'}, **auth_headers)
+
+        assert response.status_code == 404
+
     def test_ignores_heading_and_alias_suffixes(self, client, auth_headers, indexed_vault):
         """#見出し や |別名 を落として解決することを確認する。"""
         response = client.get(
