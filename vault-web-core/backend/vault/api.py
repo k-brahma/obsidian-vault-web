@@ -352,8 +352,14 @@ def resolve_note(user, name: str) -> Note | None:
     ``.csv`` へ落ちる（AI が台帳 CSV を ``[[ファイル名]]`` で引用するため。
     同名の ``.md`` があるときに CSV が勝つことはない）。
 
+    ``[[エントリー先候補.csv]]`` のように拡張子付きで書かれた名前は、その拡張子の
+    ファイルとして解決する（拡張子を二重に足して外さない）。
+
     :return: 見つかった :class:`~vault.models.Note`。無ければ ``None``。
     """
+    for suffix in INDEXABLE_SUFFIXES:
+        if name.lower().endswith(suffix):
+            return _resolve_note_with_suffix(user, name[: -len(suffix)], suffix)
     for suffix in INDEXABLE_SUFFIXES:
         note = _resolve_note_with_suffix(user, name, suffix)
         if note is not None:

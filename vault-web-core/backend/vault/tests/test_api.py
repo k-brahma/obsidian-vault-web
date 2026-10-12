@@ -317,6 +317,22 @@ class TestVaultApiResolveWikilink:
 
         assert response.status_code == 404
 
+    def test_resolves_a_name_written_with_its_extension(self, client, auth_headers, indexed_vault):
+        """``[[ledger.csv]]`` のように拡張子付きで書かれた名前を解決できることを確認する。"""
+        response = client.get('/api/vault/resolve/', {'name': 'ledger.csv'}, **auth_headers)
+
+        assert response.status_code == 200
+        assert response.json()['path'] == '40_Knowledge/ledger.csv'
+
+    def test_resolves_a_markdown_name_written_with_its_extension(
+        self, client, auth_headers, indexed_vault
+    ):
+        """``[[keep.md]]`` も ``00_Inbox/keep.md`` へ解決できることを確認する。"""
+        response = client.get('/api/vault/resolve/', {'name': 'keep.md'}, **auth_headers)
+
+        assert response.status_code == 200
+        assert response.json()['path'] == '00_Inbox/keep.md'
+
     def test_ignores_heading_and_alias_suffixes(self, client, auth_headers, indexed_vault):
         """#見出し や |別名 を落として解決することを確認する。"""
         response = client.get(
