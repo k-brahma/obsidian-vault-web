@@ -1,6 +1,5 @@
 <script>
   import { page } from '$app/state'
-  import { onMount } from 'svelte'
   import ErrorMessage from '$lib/components/common/ErrorMessage.svelte'
   import NoteView from '$lib/components/vault/NoteView.svelte'
   import VaultNotConfigured from '$lib/components/vault/VaultNotConfigured.svelte'
@@ -12,9 +11,18 @@
   let error = $state('')
   let notConfigured = $state(false)
 
-  onMount(async () => {
-    const path = page.url.searchParams.get('path')
-    const name = page.url.searchParams.get('name')
+  // ノート本文の wikilink は同じルート（/vault/note?name=...）へ遷移するため、
+  // onMount では 2 回目以降の遷移でノートが読み直されない。クエリ文字列を追跡して
+  // 変わるたびに取得し直す。遷移が連続したときは最後の要求だけを採用する。
+  let requestId = 0
+
+  async function loadNote(path, name) {
+    const id = ++requestId
+    loading = true
+    notFound = false
+    error = ''
+    notConfigured = false
+    note = null
     if (!path && !name) {
       notFound = true
       loading = false
@@ -22,14 +30,23 @@
     }
     try {
       const resolvedPath = path || (await vaultService.resolve(name)).path
-      note = await vaultService.getNote(resolvedPath)
+      const loaded = await vaultService.getNote(resolvedPath)
+      if (id !== requestId) return
+      note = loaded
     } catch (reason) {
+      if (id !== requestId) return
       if (isVaultNotConfigured(reason)) notConfigured = true
       else if (reason?.response?.status === 404) notFound = true
       else error = getVaultError(reason, 'ノートを読み込めませんでした。')
     } finally {
-      loading = false
+      if (id === requestId) loading = false
     }
+  }
+
+  $effect(() => {
+    const path = page.url.searchParams.get('path')
+    const name = page.url.searchParams.get('name')
+    void loadNote(path, name)
   })
 </script>
 
