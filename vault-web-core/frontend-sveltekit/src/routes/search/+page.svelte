@@ -78,7 +78,7 @@
     <p class="count">{results.length} 件の結果</p>
     {#if results.length}
       <div class="results">
-        {#each results as result (result.path)}<a
+        {#each results as result, index (`${result.path}#${result.heading ?? ''}#${index}`)}<a
             class="result"
             href={`/vault/note?path=${encodeURIComponent(result.path)}`}
             ><div class="result-title">

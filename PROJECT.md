@@ -265,7 +265,8 @@ vault-web/
 - `POST /api/vault/sync/`: `git fetch` → `pull --ff-only` → `content_hash` が変わった `.md` / `.csv` だけ再チャンク・再 embedding。消えたファイルは `Note` を削除。同時実行は 1 本（ロック）
 - 初回のフルインデックスは管理コマンド `python manage.py reindex_vault --user <email>`（`--no-embed` で embedding をスキップ）
 - embedding は OpenAI `text-embedding-3-small`。`OPENAI_API_KEY` が空なら embedding を作らず、検索はキーワードのみで動く
-- 検索はキーワード（本文・タイトルの AND 部分一致）と意味検索（cosine）を RRF で融合
+- 検索はキーワード（本文・タイトルの AND 部分一致、関連度順、日付は表記揺れを吸収）と意味検索（cosine）をチャンク単位の RRF で融合。結果はチャンク単位で、CSV はヒットした行チャンクをすべて、Markdown は 1 ノート 2 チャンクまで返す（API_CONTRACT §3）
+- AI コンシェルジュは vault の `.vault-web/concierge.md`（任意）を system prompt に入れる（4,000 字まで。この固定パスだけを `VaultService.read_concierge_guide` で読む）
 
 ### AI 機能
 

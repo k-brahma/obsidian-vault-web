@@ -57,9 +57,12 @@ TOOLS = [
         'name': TOOL_SEARCH_VAULT,
         'description': (
             '利用者の vault（Markdown ノートと CSV）をキーワードと意味の両方で検索する。'
-            '結果はノートごとに path / title / heading / snippet / score を返す（本文全体は'
-            '返さない）。見つからないときは言い換え・別の語・固有名詞の一部で検索し直す。'
-            '中身を確かめるには read_note を使う。'
+            '結果はヒットしたチャンク（見出しの節、CSV なら数行）ごとに path / title / heading'
+            ' / snippet / score を返す（本文全体は返さない）。同じ path が heading 違いで'
+            '複数回返ることがある（CSV はヒットした行ごと、Markdown は 1 ノート 2 件まで）。'
+            'スペース区切りの語は AND。日付は 2026-10-12 / 10/12 / 10月12日 などどの表記でも'
+            '一致する。見つからないときは言い換え・別の語・固有名詞の一部・別の日付表記で'
+            '検索し直す。中身を確かめるには read_note を使う。'
         ),
         'input_schema': {
             'type': 'object',

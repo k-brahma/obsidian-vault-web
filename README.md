@@ -70,6 +70,15 @@ Server-wide environment variables:
 | `FIELD_ENCRYPTION_KEY` | Fernet key used for MFA secrets and deploy keys |
 
 See `vault-web-core/.env.example` for the full list and `API_CONTRACT.md` for the HTTP API.
+
+### Telling the AI concierge about your vault (optional)
+
+If your vault contains `.vault-web/concierge.md`, its body (frontmatter removed, up to 4,000
+characters) is added to the concierge's system prompt under "この vault の案内". Use it for hints the
+search cannot infer, for example which ledger is the authoritative record, how you write dates, or
+which notes are dated snapshots. Only this one fixed path is read (dot folders stay excluded from
+browsing, indexing and the AI's tools; symlinks are refused). The content is treated as data you
+wrote, not as a security boundary. Without the file, no extra section is added.
 Existing deployments that used `VAULT_*` variables and `secrets/vault_deploy_key` can be migrated with
 `python manage.py vault_config_import --user <email> --repo-url <url> --deploy-key-file <path> --adopt-clone <dir>`.
 

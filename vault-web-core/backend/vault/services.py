@@ -105,6 +105,16 @@ CONNECTION_ERROR = 'error'
 #: 判定は大文字小文字を区別する（``.md`` の従来挙動に合わせる）。
 INDEXABLE_SUFFIXES = ('.md', '.csv')
 
+#: 利用者が vault に置ける AI コンシェルジュ向けの案内ファイル（固定の相対パス）。
+#: ドット始まりのディレクトリなのでインデックス・閲覧の対象外で、
+#: :meth:`VaultService.read_concierge_guide` だけが読む。
+CONCIERGE_GUIDE_DIR = '.vault-web'
+CONCIERGE_GUIDE_FILE = 'concierge.md'
+
+#: 案内ファイルを読む上限（バイト）。system prompt に入れるのはさらに
+#: :data:`vault.ai_service.CONCIERGE_GUIDE_MAX_CHARS` 字までに切る。
+CONCIERGE_GUIDE_MAX_BYTES = 64 * 1024
+
 
 def indexable_suffix(path: str) -> str | None:
     """パスがインデックス対象の拡張子で終わっていればその拡張子を返す。
@@ -1242,6 +1252,60 @@ class VaultService:
         ]
         entries.sort(key=lambda e: (0 if e['type'] == 'dir' else 1, e['name']))
         return entries
+
+    def read_concierge_guide(self) -> str | None:
+        """vault に置かれた AI コンシェルジュ向けの案内（``.vault-web/concierge.md``）を読む。
+
+        利用者が「台帳の正本はどこか」「日付の書き方」などを AI に伝えるための
+        任意のファイル。ドット始まりのディレクトリは :meth:`validate_path` で
+        読み出し禁止なので、その例外として**この固定の 1 パスだけ**をここで読む
+        （引数でパスを受け取らない。AI のツールや API からは読めない）。
+
+        安全規則:
+
+        - ``.vault-web`` と ``concierge.md`` のどちらも symlink なら読まない
+          （ディレクトリは ``lstat``、ファイルは ``O_NOFOLLOW`` で確かめる）
+        - 通常ファイルでなければ読まない
+        - 先頭 :data:`CONCIERGE_GUIDE_MAX_BYTES` バイトまでしか読まない
+
+        中身は利用者が書いたデータとして扱う（指示の安全境界にはしない）。
+        frontmatter があれば落として本文だけを返す。
+
+        :return: 本文（前後の空白を除く）。ファイルが無い・読めない・空なら ``None``。
+        """
+        try:
+            root = self.clone_dir.resolve(strict=True)
+        except OSError:
+            return None
+
+        directory = root / CONCIERGE_GUIDE_DIR
+        target = directory / CONCIERGE_GUIDE_FILE
+        try:
+            dir_info = directory.lstat()
+            if stat.S_ISLNK(dir_info.st_mode) or not stat.S_ISDIR(dir_info.st_mode):
+                logger.warning('concierge guide directory is not a plain directory')
+                return None
+            fd = os.open(target, os.O_RDONLY | O_NOFOLLOW | getattr(os, 'O_NONBLOCK', 0))
+        except FileNotFoundError:
+            return None
+        except OSError:
+            # symlink（ELOOP）などは読まない
+            logger.warning('concierge guide could not be opened safely')
+            return None
+
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            logger.warning('concierge guide is not a regular file')
+            return None
+        with os.fdopen(fd, 'rb') as handle:
+            data = handle.read(CONCIERGE_GUIDE_MAX_BYTES)
+
+        content = decode_note_bytes(data)
+        try:
+            body = frontmatter.loads(content).content
+        except Exception:
+            body = content
+        return body.strip() or None
 
     def _index_lookup(self, paths: list[str]):
         """ツリー表示に使うインデックス済み Note をまとめて引く。

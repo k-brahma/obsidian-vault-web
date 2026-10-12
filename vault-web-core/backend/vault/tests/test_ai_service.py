@@ -14,6 +14,9 @@ import pytest
 
 from vault import ai_service
 from vault.ai_service import (
+    CONCIERGE_GUIDE_HEADING,
+    CONCIERGE_GUIDE_MAX_CHARS,
+    CONCIERGE_GUIDE_TRUNCATED_NOTE,
     FORCE_ANSWER_NOTE,
     HISTORY_LIMIT,
     MAX_FINAL_SOURCES,
@@ -22,8 +25,10 @@ from vault.ai_service import (
     TOOL_DEADLINE_SECONDS,
     build_concierge_system_prompt,
     build_history_messages,
+    load_concierge_guide,
     merge_sources,
     public_sources,
+    render_concierge_guide,
     retrieve_sources,
     run_concierge,
     source_wikilink,
@@ -75,6 +80,79 @@ class TestAiServiceBuildConciergeSystemPrompt:
 
         assert '書き換える能力を持たない' in prompt
         assert '日本語' in prompt
+
+    def test_includes_the_search_guidance(self):
+        """日付の表記揺れ・CSV の行単位の結果・正本・スナップショットの指針が入ることを確認する。"""
+        prompt = build_concierge_system_prompt([])
+
+        assert '日付は書き方が揺れる' in prompt
+        assert '10月12日' in prompt
+        assert 'CSV の台帳は行ごとに結果が返る' in prompt
+        assert '正本を確かめる' in prompt
+        assert 'スナップショットは古いことがある' in prompt
+
+    def test_inserts_the_vault_guide_before_the_sources(self):
+        """vault の案内があれば見出し付きの節として根拠ノートの前に入れることを確認する。"""
+        prompt = build_concierge_system_prompt([], '台帳の正本は ledger.csv')
+
+        assert CONCIERGE_GUIDE_HEADING in prompt
+        assert '台帳の正本は ledger.csv' in prompt
+        assert prompt.index(CONCIERGE_GUIDE_HEADING) < prompt.index('## 根拠ノート')
+
+    def test_omits_the_guide_section_without_a_guide(self):
+        """案内が無ければ節そのものを出さないことを確認する。"""
+        assert CONCIERGE_GUIDE_HEADING not in build_concierge_system_prompt([])
+        assert CONCIERGE_GUIDE_HEADING not in build_concierge_system_prompt([], '   ')
+
+    def test_guide_with_braces_is_inserted_verbatim(self):
+        """案内の中の波括弧がテンプレートの置換に影響しないことを確認する。"""
+        prompt = build_concierge_system_prompt([], '書式 {sources} と {x}')
+
+        assert '書式 {sources} と {x}' in prompt
+
+
+class TestAiServiceRenderConciergeGuide:
+    def test_renders_heading_and_body(self):
+        """見出し・説明・本文の順の節にすることを確認する。"""
+        section = render_concierge_guide('  本文  ')
+
+        assert section.startswith(CONCIERGE_GUIDE_HEADING + '\n\n')
+        assert section.endswith('本文\n\n')
+
+    @pytest.mark.parametrize('guide', [None, '', ' \n '])
+    def test_returns_empty_string_without_a_guide(self, guide):
+        """案内が無い・空なら空文字を返すことを確認する。"""
+        assert render_concierge_guide(guide) == ''
+
+    def test_caps_the_body(self):
+        """本文を CONCIERGE_GUIDE_MAX_CHARS 字で切り、切ったことを添えることを確認する。"""
+        section = render_concierge_guide('ゑ' * (CONCIERGE_GUIDE_MAX_CHARS + 500))
+
+        assert section.count('ゑ') == CONCIERGE_GUIDE_MAX_CHARS
+        assert CONCIERGE_GUIDE_TRUNCATED_NOTE in section
+
+    def test_does_not_mark_a_body_at_the_cap(self):
+        """ちょうど上限の本文は切らず、注記も付けないことを確認する。"""
+        section = render_concierge_guide('ゑ' * CONCIERGE_GUIDE_MAX_CHARS)
+
+        assert section.count('ゑ') == CONCIERGE_GUIDE_MAX_CHARS
+        assert CONCIERGE_GUIDE_TRUNCATED_NOTE not in section
+
+
+class TestAiServiceLoadConciergeGuide:
+    def test_reads_through_the_service(self):
+        """利用者のサービスの read_concierge_guide を通して読むことを確認する。"""
+        service = SimpleNamespace(read_concierge_guide=lambda: '案内')
+
+        assert load_concierge_guide(service) == '案内'
+
+    def test_returns_none_when_reading_fails(self):
+        """読み出しが失敗しても例外にせず None を返すことを確認する。"""
+
+        def _boom():
+            raise OSError('disk error')
+
+        assert load_concierge_guide(SimpleNamespace(read_concierge_guide=_boom)) is None
 
 
 class TestAiServiceSourceWikilink:
@@ -412,6 +490,44 @@ class TestAiServiceRunConcierge:
         deltas = [data for kind, data in _run(indexed_vault, thread) if kind == 'delta']
 
         assert deltas == ['一覧を見ました。', '以上です。']
+
+    def test_injects_the_vault_guide_into_the_system_prompt(
+        self, indexed_vault, thread, use_client
+    ):
+        """vault の .vault-web/concierge.md の本文を system prompt に入れることを確認する。"""
+        guide_dir = indexed_vault.clone_dir / '.vault-web'
+        guide_dir.mkdir()
+        (guide_dir / 'concierge.md').write_text('台帳は ledger.csv が正本。', encoding='utf-8')
+        client = use_client(_round('答え'))
+
+        _run(indexed_vault, thread)
+
+        system = client.calls[0]['system']
+        assert CONCIERGE_GUIDE_HEADING in system
+        assert '台帳は ledger.csv が正本。' in system
+
+    def test_omits_the_guide_when_the_vault_has_none(self, indexed_vault, thread, use_client):
+        """案内ファイルが無い vault では案内の節を出さないことを確認する。"""
+        client = use_client(_round('答え'))
+
+        _run(indexed_vault, thread)
+
+        assert CONCIERGE_GUIDE_HEADING not in client.calls[0]['system']
+
+    def test_warm_start_finds_dates_in_a_natural_language_question(
+        self, indexed_vault, thread, use_client, user
+    ):
+        """空白の無い日本語の質問でも、日付の別表記で書かれたノートが最初の根拠に入ることを確認する。"""
+        note = Note.objects.create(user=user, path='log.md', title='記録', content_hash='q')
+        NoteChunk.objects.create(note=note, ordinal=0, content='10/12 に提出した記録。')
+        client = use_client(_round('答え'))
+
+        events = list(
+            run_concierge(indexed_vault, thread, '2026年10月12日に提出したものは何件ですか？')
+        )
+
+        assert [s['path'] for s in events[0][1]] == ['log.md']
+        assert '10/12 に提出した記録。' in client.calls[0]['system']
 
     def test_passes_model_system_tools_and_history(self, indexed_vault, thread, use_client):
         """モデル・system・ツール定義・履歴を渡し、通常はツールを禁止しないことを確認する。"""

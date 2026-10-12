@@ -897,3 +897,77 @@ class TestVaultServiceListDir:
         """インデックス対象を含まないディレクトリは FileNotFoundError になることを確認する。"""
         with pytest.raises(FileNotFoundError):
             service.list_dir('no_such_dir')
+
+
+class TestVaultServiceReadConciergeGuide:
+    def _write(self, service, content, *, name='concierge.md'):
+        directory = service.clone_dir / '.vault-web'
+        directory.mkdir(exist_ok=True)
+        target = directory / name
+        target.write_text(content, encoding='utf-8')
+        return target
+
+    def test_returns_none_when_the_file_is_missing(self, service):
+        """案内ファイルが無ければ None を返すことを確認する。"""
+        assert service.read_concierge_guide() is None
+
+    def test_returns_none_without_a_clone(self, vault_config):
+        """clone がまだ無いときも例外にせず None を返すことを確認する。"""
+        assert VaultService(vault_config).read_concierge_guide() is None
+
+    def test_reads_the_body(self, service):
+        """本文を前後の空白を除いて返すことを確認する。"""
+        self._write(service, '\n台帳の正本は 40_Knowledge/ledger.csv。\n\n')
+
+        assert service.read_concierge_guide() == '台帳の正本は 40_Knowledge/ledger.csv。'
+
+    def test_drops_frontmatter(self, service):
+        """frontmatter は落として本文だけを返すことを確認する。"""
+        self._write(service, '---\ntags: [guide]\n---\n\n本文だけ。\n')
+
+        assert service.read_concierge_guide() == '本文だけ。'
+
+    def test_empty_file_is_treated_as_missing(self, service):
+        """空白だけのファイルは None として扱うことを確認する。"""
+        self._write(service, '  \n\n')
+
+        assert service.read_concierge_guide() is None
+
+    def test_reads_at_most_the_byte_cap(self, service, monkeypatch):
+        """先頭 CONCIERGE_GUIDE_MAX_BYTES バイトまでしか読まないことを確認する。"""
+        monkeypatch.setattr(services, 'CONCIERGE_GUIDE_MAX_BYTES', 10)
+        self._write(service, 'a' * 50)
+
+        assert service.read_concierge_guide() == 'a' * 10
+
+    def test_refuses_a_symlinked_file(self, service, tmp_path):
+        """concierge.md が symlink なら辿らずに None を返すことを確認する。"""
+        outside = tmp_path / 'outside.md'
+        outside.write_text('外の秘密', encoding='utf-8')
+        directory = service.clone_dir / '.vault-web'
+        directory.mkdir()
+        (directory / 'concierge.md').symlink_to(outside)
+
+        assert service.read_concierge_guide() is None
+
+    def test_refuses_a_symlinked_directory(self, service, tmp_path):
+        """.vault-web が symlink なら辿らずに None を返すことを確認する。"""
+        outside = tmp_path / 'outside-dir'
+        outside.mkdir()
+        (outside / 'concierge.md').write_text('外の秘密', encoding='utf-8')
+        (service.clone_dir / '.vault-web').symlink_to(outside, target_is_directory=True)
+
+        assert service.read_concierge_guide() is None
+
+    def test_refuses_a_non_regular_file(self, service):
+        """concierge.md がディレクトリなど通常ファイルでなければ None を返すことを確認する。"""
+        (service.clone_dir / '.vault-web' / 'concierge.md').mkdir(parents=True)
+
+        assert service.read_concierge_guide() is None
+
+    def test_the_guide_stays_unreadable_through_read_note(self, service):
+        """案内ファイルは read_note（API・AI ツールの経路）からは読めないことを確認する。"""
+        self._write(service, '案内')
+
+        with pytest.raises(VaultPathError):
+            service.read_note('.vault-web/concierge.md')
