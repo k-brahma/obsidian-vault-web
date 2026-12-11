@@ -187,7 +187,7 @@ source: vault-web
 
 - 処理: ファイル作成 → `git add` → `git commit`（author は `VAULT_GIT_AUTHOR_*`、message `Add inbox note: <title>`）→ `git pull --rebase` → `git push`。
 - commit できたノートはその場でキーワード検索の索引に入れる（embedding は次の sync で作る）。
-- push に失敗したら commit は残したまま 502 を返す（次の sync / capture で再 push を試みる）。
+- push に失敗したら commit は残したまま 502 `{"detail": "the note was committed locally but could not be pushed"}` を返す（次の sync / capture で再 push を試みる）。frontend はこの detail を「サーバーには保存済み・次の同期で送信」と表示し、二重保存を防ぐため入力欄を空にする。
 - **既存ファイルは絶対に上書きしない**。
 
 レスポンス（201）:
