@@ -385,8 +385,12 @@ def sync_and_index(service, *, embed: bool = True) -> dict:
         pull_result = service.pull()
         service.push_if_ahead()
 
+        # 差分の起点は「前回インデックスした commit」。pull 前の HEAD を使うと、
+        # その間に capture が積んだ commit（と capture 前の pull で取り込んだ
+        # 変更）が差分から漏れて索引に入らない。起点が clone に無ければ
+        # （repo の付け替え・履歴の書き換え）フルインデックスで追いつく。
         state = SyncState.load(user)
-        before = pull_result['before'] if state.head_commit else None
+        before = state.head_commit if service.has_commit(state.head_commit) else None
 
         if not before:
             result = full_reindex(service, embed=embed)

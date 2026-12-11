@@ -17,6 +17,7 @@ from vault.indexer import (
     sync_and_index,
 )
 from vault.models import Note, NoteChunk, SyncState
+from vault.tests.conftest import _git
 
 
 @pytest.fixture
@@ -339,3 +340,55 @@ class TestIndexerSyncAndIndex:
     def test_reports_duration(self, service):
         """duration_ms を返すことを確認する。"""
         assert sync_and_index(service, embed=False)['duration_ms'] >= 0
+
+    def test_indexes_note_captured_between_syncs(self, service):
+        """sync → Web からのメモ → sync で、メモが索引に入ることを確認する。
+
+        capture は commit を作業ツリーの HEAD に積むので、2 回目の sync の pull
+        前の HEAD を差分の起点にするとメモの commit が差分から漏れる。
+        """
+        sync_and_index(service, embed=False)
+        captured = service.create_inbox_note('あとで探すメモ', 'deltaword を含む本文。')
+
+        sync_and_index(service, embed=False)
+
+        note = Note.objects.get(user=service.user, path=captured['path'])
+        assert 'deltaword' in note.body
+
+    def test_indexes_remote_change_pulled_by_capture(self, service, bare_repo, tmp_path):
+        """capture の前の pull で取り込んだ PC 側の変更も、次の sync で索引に入ることを確認する。"""
+        sync_and_index(service, embed=False)
+        _push_note_from_other_clone(
+            bare_repo, tmp_path / 'pc', '40_Knowledge/from-pc.md', '# PC から\n\nepsilonword。\n'
+        )
+        service.pull()  # capture_note が commit の前に行う pull と同じ
+        service.create_inbox_note('メモ', '本文')
+
+        sync_and_index(service, embed=False)
+
+        assert Note.objects.filter(user=service.user, path='40_Knowledge/from-pc.md').exists()
+
+    def test_falls_back_to_full_index_when_recorded_commit_is_unknown(self, service):
+        """記録済みの commit が clone に無ければ、フルインデックスで追いつくことを確認する。"""
+        sync_and_index(service, embed=False)
+        state = SyncState.load(service.user)
+        state.head_commit = '0' * 40
+        state.save()
+        captured = service.create_inbox_note('消えた起点', '本文')
+
+        sync_and_index(service, embed=False)
+
+        assert Note.objects.filter(user=service.user, path=captured['path']).exists()
+
+
+def _push_note_from_other_clone(bare_repo, clone_dir, rel_path: str, content: str) -> None:
+    """別の clone（PC 側を想定）からノートを 1 件 commit・push する。"""
+    _git(['clone', str(bare_repo), str(clone_dir)], cwd=clone_dir.parent)
+    _git(['config', 'user.email', 'pc@example.com'], cwd=clone_dir)
+    _git(['config', 'user.name', 'PC'], cwd=clone_dir)
+    target = clone_dir / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding='utf-8', newline='\n')
+    _git(['add', '-A'], cwd=clone_dir)
+    _git(['commit', '-m', 'from pc'], cwd=clone_dir)
+    _git(['push', 'origin', 'main'], cwd=clone_dir)
