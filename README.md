@@ -24,7 +24,8 @@ stores a search index on the server, so you can stop using it at any time and yo
 - **Voice conversation** (`/voice`) – talk to the concierge through the ElevenLabs Agents Platform over WebRTC.
   The agent searches your vault through a webhook tool; the webhook checks a shared secret and a per-session
   token that decides whose vault is searched. Conversations have a time limit and end after a long silence
-- **Sync** – one button pulls the repository and re-indexes only the files that changed
+- **Sync** – one button pulls the repository, re-indexes only the files changed since the last sync,
+  and fills in embeddings that could not be created earlier
 - **Multi-tenant, no public sign-up** – accounts are created on the server; each user has an isolated vault configuration, clone and index. Email/password + TOTP MFA
 
 ## Design principles

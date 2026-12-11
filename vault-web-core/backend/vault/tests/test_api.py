@@ -15,6 +15,7 @@ from django.utils import timezone
 
 from vault import ai_service
 from vault import api as vault_api
+from vault import indexer as indexer_module
 from vault.indexer import full_reindex
 from vault.models import ChatMessage, ChatThread, Note, VoiceSession
 from vault.services import VaultBusyError, VaultPushError
@@ -461,6 +462,19 @@ class TestVaultApiCaptureNote:
         assert data['pushed'] is True
         assert (service.clone_dir / data['path']).exists()
 
+    def test_indexes_the_new_note_for_keyword_search(self, client, auth_headers, service):
+        """保存直後から（同期を待たずに）キーワード検索に出ることを確認する。"""
+        response = client.post(
+            '/api/vault/capture/',
+            data=json.dumps({'title': 'すぐ探す', 'body': 'kappaword を含む本文'}),
+            content_type='application/json',
+            **auth_headers,
+        )
+
+        found = client.get('/api/vault/search/', {'q': 'kappaword'}, **auth_headers).json()
+        assert response.status_code == 201
+        assert response.json()['path'] in {item['path'] for item in found['results']}
+
     def test_empty_title_uses_generated_name(self, client, auth_headers, service):
         """タイトルが空でも自動命名で作成できることを確認する。"""
         response = client.post(
@@ -539,6 +553,32 @@ class TestVaultApiCaptureNote:
             )
 
         assert response.status_code == 409
+
+
+class TestVaultApiIndexCapturedNote:
+    def test_indexes_without_embedding(self, service, monkeypatch, settings):
+        """キーワード検索用に索引へ入れ、embedding は作らないことを確認する。"""
+        settings.OPENAI_API_KEY = 'test-key'
+        monkeypatch.setattr(
+            indexer_module, 'embed_texts', lambda texts: pytest.fail('embedding requested')
+        )
+
+        vault_api._index_captured_note(service, '40_Knowledge/sample.md')
+
+        note = Note.objects.get(user=service.user, path='40_Knowledge/sample.md')
+        assert note.chunks.filter(embedding__isnull=True).count() == note.chunks.count()
+
+    def test_swallows_indexing_errors(self, service, monkeypatch):
+        """索引に失敗しても例外を外へ出さないことを確認する（メモは保存済みのため）。"""
+
+        def _boom(*args, **kwargs):
+            raise RuntimeError('index failed')
+
+        monkeypatch.setattr(vault_api, 'index_paths', _boom)
+
+        vault_api._index_captured_note(service, '40_Knowledge/sample.md')
+
+        assert not Note.objects.filter(user=service.user).exists()
 
 
 class TestVaultApiListThreads:

@@ -3,13 +3,20 @@
   import ErrorMessage from '$lib/components/common/ErrorMessage.svelte'
   import VaultNotConfigured from '$lib/components/vault/VaultNotConfigured.svelte'
   import { t, uiLocale } from '$lib/i18n.js'
-  import { getVaultError, isVaultNotConfigured, vaultService } from '$lib/services/vaultService.js'
+  import {
+    getVaultError,
+    isCaptureNotPushed,
+    isVaultNotConfigured,
+    vaultService,
+  } from '$lib/services/vaultService.js'
 
   let title = $state('')
   let body = $state('')
   let saving = $state(false)
   let error = $state('')
   let saved = $state(/** @type {any} */ (null))
+  // サーバには commit 済みで、GitHub への push だけ残っている（次の同期で送る）
+  let savedNotPushed = $state(false)
   let notConfigured = $state(false)
 
   onMount(async () => {
@@ -26,13 +33,19 @@
     saving = true
     error = ''
     saved = null
+    savedNotPushed = false
     try {
       saved = await vaultService.capture({ title: title.trim(), body: body.trim() })
       title = ''
       body = ''
     } catch (reason) {
       if (isVaultNotConfigured(reason)) notConfigured = true
-      else error = getVaultError(reason, '保存に失敗しました。')
+      else if (isCaptureNotPushed(reason)) {
+        // 入力を残すと、もう一度保存したときに同じメモがもう 1 件できてしまう
+        savedNotPushed = true
+        title = ''
+        body = ''
+      } else error = getVaultError(reason, '保存に失敗しました。')
     } finally {
       saving = false
     }
@@ -62,6 +75,15 @@
         {#if saved.github_url}<a href={saved.github_url} target="_blank" rel="noopener noreferrer"
             >GitHub で開く</a
           >{/if}
+      </div>
+    {/if}
+    {#if savedNotPushed}
+      <div class="pending" role="status">
+        <strong>サーバーには保存しました</strong>
+        <span
+          >GitHub
+          への送信だけできませんでした。右上の「同期」を押すと送信します（もう一度保存する必要はありません）。</span
+        >
       </div>
     {/if}
     <form
@@ -197,6 +219,17 @@
     color: #166534;
     font-size: 0.86rem;
     overflow-wrap: anywhere;
+  }
+  .pending {
+    display: grid;
+    gap: 0.3rem;
+    padding: 0.8rem 1rem;
+    margin-bottom: 1rem;
+    border: 1px solid #fde68a;
+    border-radius: 0.6rem;
+    background: #fffbeb;
+    color: #92400e;
+    font-size: 0.86rem;
   }
   .success a {
     color: #166534;

@@ -17,6 +17,7 @@ from vault.indexer import (
     sync_and_index,
 )
 from vault.models import Note, NoteChunk, SyncState
+from vault.tests.conftest import _git
 
 
 @pytest.fixture
@@ -31,6 +32,24 @@ def fake_embeddings(monkeypatch, settings):
     monkeypatch.setattr(indexer, 'embed_texts', _fake_embed)
     monkeypatch.setattr(indexer, 'embedding_enabled', lambda: True)
     return _fake_embed
+
+
+@pytest.fixture
+def flaky_embeddings(monkeypatch, settings):
+    """最初の 1 回だけ embedding 生成に失敗する（API 障害・キー未設定を想定）。"""
+    settings.OPENAI_API_KEY = 'test-key'
+    dimensions = settings.OPENAI_EMBEDDING_DIMENSIONS
+    calls = {'count': 0}
+
+    def _flaky_embed(texts):
+        calls['count'] += 1
+        if calls['count'] == 1:
+            return [None for _ in texts]
+        return [[0.01] * dimensions for _ in texts]
+
+    monkeypatch.setattr(indexer, 'embed_texts', _flaky_embed)
+    monkeypatch.setattr(indexer, 'embedding_enabled', lambda: True)
+    return calls
 
 
 class TestIndexerChunkNote:
@@ -268,6 +287,24 @@ class TestIndexerIndexPaths:
         assert NoteChunk.objects.filter(embedding__isnull=False).count() == 0
 
 
+class TestIndexerEmbedMissing:
+    def test_fills_only_own_chunks_up_to_the_limit(self, service, other_user, fake_embeddings):
+        """自分の embedding 欠けチャンクだけを、上限件数まで埋めることを確認する。"""
+        index_paths(service, ['40_Knowledge/sample.md'], embed=False)
+        other_note = Note.objects.create(
+            user=other_user, path='x.md', title='x', content_hash='x'
+        )
+        NoteChunk.objects.create(note=other_note, ordinal=0, content='他人のチャンク')
+
+        filled = indexer._embed_missing(service.user, limit=2)
+
+        assert filled == 2
+        assert NoteChunk.objects.filter(
+            note__user=service.user, embedding__isnull=True
+        ).count() == 1
+        assert NoteChunk.objects.get(note=other_note).embedding is None
+
+
 class TestIndexerFullReindex:
     def test_indexes_all_notes_excluding_excluded_dirs(self, service):
         """対象ノートを全部入れ、除外ディレクトリを入れないことを確認する。"""
@@ -294,6 +331,17 @@ class TestIndexerFullReindex:
         full_reindex(service, embed=False)
 
         assert SyncState.load(service.user).last_indexed_at is not None
+
+    def test_fills_embeddings_missing_from_an_earlier_run(self, service, flaky_embeddings):
+        """前回 embedding に失敗したチャンクを、本文が同じでも埋め直すことを確認する。"""
+        full_reindex(service, embed=True)
+        assert NoteChunk.objects.filter(embedding__isnull=True).exists()
+
+        result = full_reindex(service, embed=True)
+
+        assert result['indexed'] == 0
+        assert result['embedded_chunks'] > 0
+        assert not NoteChunk.objects.filter(embedding__isnull=True).exists()
 
 
 class TestIndexerIncrementalReindex:
@@ -339,3 +387,66 @@ class TestIndexerSyncAndIndex:
     def test_reports_duration(self, service):
         """duration_ms を返すことを確認する。"""
         assert sync_and_index(service, embed=False)['duration_ms'] >= 0
+
+    def test_fills_embeddings_missing_from_an_earlier_sync(self, service, flaky_embeddings):
+        """前回 sync で embedding に失敗したチャンクを、変更の無い sync で埋めることを確認する。"""
+        sync_and_index(service, embed=True)
+        assert NoteChunk.objects.filter(embedding__isnull=True).exists()
+
+        result = sync_and_index(service, embed=True)
+
+        assert result['changed'] == 0
+        assert result['embedded_chunks'] > 0
+        assert not NoteChunk.objects.filter(embedding__isnull=True).exists()
+
+    def test_indexes_note_captured_between_syncs(self, service):
+        """sync → Web からのメモ → sync で、メモが索引に入ることを確認する。
+
+        capture は commit を作業ツリーの HEAD に積むので、2 回目の sync の pull
+        前の HEAD を差分の起点にするとメモの commit が差分から漏れる。
+        """
+        sync_and_index(service, embed=False)
+        captured = service.create_inbox_note('あとで探すメモ', 'deltaword を含む本文。')
+
+        sync_and_index(service, embed=False)
+
+        note = Note.objects.get(user=service.user, path=captured['path'])
+        assert 'deltaword' in note.body
+
+    def test_indexes_remote_change_pulled_by_capture(self, service, bare_repo, tmp_path):
+        """capture の前の pull で取り込んだ PC 側の変更も、次の sync で索引に入ることを確認する。"""
+        sync_and_index(service, embed=False)
+        _push_note_from_other_clone(
+            bare_repo, tmp_path / 'pc', '40_Knowledge/from-pc.md', '# PC から\n\nepsilonword。\n'
+        )
+        service.pull()  # capture_note が commit の前に行う pull と同じ
+        service.create_inbox_note('メモ', '本文')
+
+        sync_and_index(service, embed=False)
+
+        assert Note.objects.filter(user=service.user, path='40_Knowledge/from-pc.md').exists()
+
+    def test_falls_back_to_full_index_when_recorded_commit_is_unknown(self, service):
+        """記録済みの commit が clone に無ければ、フルインデックスで追いつくことを確認する。"""
+        sync_and_index(service, embed=False)
+        state = SyncState.load(service.user)
+        state.head_commit = '0' * 40
+        state.save()
+        captured = service.create_inbox_note('消えた起点', '本文')
+
+        sync_and_index(service, embed=False)
+
+        assert Note.objects.filter(user=service.user, path=captured['path']).exists()
+
+
+def _push_note_from_other_clone(bare_repo, clone_dir, rel_path: str, content: str) -> None:
+    """別の clone（PC 側を想定）からノートを 1 件 commit・push する。"""
+    _git(['clone', str(bare_repo), str(clone_dir)], cwd=clone_dir.parent)
+    _git(['config', 'user.email', 'pc@example.com'], cwd=clone_dir)
+    _git(['config', 'user.name', 'PC'], cwd=clone_dir)
+    target = clone_dir / rel_path
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(content, encoding='utf-8', newline='\n')
+    _git(['add', '-A'], cwd=clone_dir)
+    _git(['commit', '-m', 'from pc'], cwd=clone_dir)
+    _git(['push', 'origin', 'main'], cwd=clone_dir)

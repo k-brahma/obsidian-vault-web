@@ -204,6 +204,15 @@ export function getVaultError(error, fallback = '処理に失敗しました。'
   return detail || error?.message || fallback
 }
 
+// capture がサーバ上の commit までは済み、push だけ失敗したときの detail（API_CONTRACT §4）
+const CAPTURE_NOT_PUSHED_DETAIL = 'the note was committed locally but could not be pushed'
+
+export function isCaptureNotPushed(error) {
+  const status = error?.response?.status ?? error?.status
+  const detail = error?.response?.data?.detail ?? error?.detail
+  return status === 502 && detail === CAPTURE_NOT_PUSHED_DETAIL
+}
+
 export function isVaultNotConfigured(error) {
   const status = error?.response?.status ?? error?.status
   const detail = error?.response?.data?.detail ?? error?.detail ?? error?.message

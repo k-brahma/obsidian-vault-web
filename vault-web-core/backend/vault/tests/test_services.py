@@ -444,6 +444,20 @@ class TestVaultServiceHeadInfo:
         assert committed_at is not None
 
 
+class TestVaultServiceHasCommit:
+    def test_true_for_head(self, service):
+        """clone にある commit なら True を返すことを確認する。"""
+        sha, _ = service.head_info()
+
+        assert service.has_commit(sha) is True
+
+    def test_false_for_unknown_or_empty(self, service):
+        """clone に無い sha と空値は False を返すことを確認する。"""
+        assert service.has_commit('0' * 40) is False
+        assert service.has_commit(None) is False
+        assert service.has_commit('') is False
+
+
 class TestVaultServiceChangedNotePaths:
     def test_reports_added_and_removed_markdown(self, service):
         """2 commit 間で追加・削除された .md を分けて返すことを確認する。"""

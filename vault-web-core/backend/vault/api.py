@@ -30,7 +30,7 @@ from accounts.auth import AuthBearer
 
 from .ai_service import AI_ERROR_MESSAGE, retrieve_sources, run_concierge
 from .embeddings import embedding_enabled
-from .indexer import sync_and_index
+from .indexer import index_paths, sync_and_index
 from .models import ChatMessage, ChatThread, Note, NoteChunk, SyncState, VaultConfig
 from .schemas import (
     CaptureInSchema,
@@ -428,6 +428,7 @@ def capture_note(request, payload: CaptureInSchema):
                 # pull できなくてもローカル commit は作れる。push 時に再度試みる。
                 logger.warning('pull before capture failed: %s', exc)
             result = service.create_inbox_note(payload.title, payload.body)
+            _index_captured_note(service, result['path'])
     except VaultBusyError:
         raise HttpError(409, BUSY_DETAIL) from None
     except VaultNotConfiguredError:
@@ -448,6 +449,19 @@ def capture_note(request, payload: CaptureInSchema):
         raise HttpError(502, 'failed to write the note to the repository') from None
 
     return Status(201, result)
+
+
+def _index_captured_note(service, path: str) -> None:
+    """保存したメモを同期を待たずにキーワード検索へ出す。
+
+    embedding は作らない（保存を OpenAI の応答待ちにしない）。次の sync の差分に
+    このパスが乗り、欠けている embedding はそこで埋まる。索引に失敗しても
+    メモ自体は commit 済みなので、保存は成功として返す。
+    """
+    try:
+        index_paths(service, [path], embed=False)
+    except Exception:
+        logger.warning('failed to index the captured note; the next sync will retry')
 
 
 # ---------------------------------------------------------------------------

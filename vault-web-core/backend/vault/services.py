@@ -856,6 +856,17 @@ class VaultService:
             committed_at = None
         return lines[0].strip(), committed_at
 
+    def has_commit(self, sha: str | None) -> bool:
+        """``sha`` が clone 内の commit として解決できるか。
+
+        前回インデックスした commit を差分の起点に使う前に確かめる（repo の
+        付け替えや履歴の書き換えで消えていれば、差分は取れない）。
+        """
+        if not sha:
+            return False
+        result = self._run_git(['cat-file', '-e', f'{sha}^{{commit}}'], check=False)
+        return result.returncode == 0
+
     def _local_ahead(self) -> bool:
         """ローカルに未 push の commit があるか。"""
         result = self._run_git(

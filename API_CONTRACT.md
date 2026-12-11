@@ -39,7 +39,7 @@ backend（Django Ninja）と frontend（SvelteKit）を別々に作るための�
 
 ### `POST /api/vault/sync/`
 
-`git fetch` + `pull --ff-only`（または rebase）→ 変更のあった `.md` / `.csv` だけ再インデックス。同期処理は同時に 1 本だけ（ロック中は 409）。
+`git fetch` + `pull --ff-only`（または rebase）→ 前回の同期で記録した commit（`head_commit`）から現在の HEAD までに変更のあった `.md` / `.csv` だけ再インデックス（記録が無い・clone に無いときはフルインデックス）。あわせて、以前に embedding を作れなかったチャンクを 1 回あたり 500 件まで埋める（`embedded_chunks` に含む）。同期処理は同時に 1 本だけ（ロック中は 409）。
 
 ```json
 {
@@ -92,7 +92,7 @@ vault の `.md` を含むディレクトリツリー。除外ディレクトリ�
 
 - ディレクトリは名前順、ファイルは名前順。`children` は dir → file の順。
 - `title` はファイル名から `.md` を外したもの（frontmatter の `title` があればそちら）。
-- `github_url` の `path` 部分は URL エンコード済み。branch は `VAULT_BRANCH`。
+- `github_url` の `path` 部分は URL エンコード済み。branch はその利用者の `VaultConfig.branch`。
 
 ### `GET /api/vault/notes/?path=<path>`
 
@@ -169,7 +169,7 @@ vault の `.md` を含むディレクトリツリー。除外ディレクトリ�
 {"title": "思いついたこと", "body": "本文（Markdown）"}
 ```
 
-- `body` は 100,000 文字まで（超過は 422）。`title` は任意（**100 文字まで**。超えると 400 `title too long`）。空なら `YYYY-MM-DD-HHMM-memo` を使う。ファイル名は UTF-8 で 200 バイトに切り詰める。
+- `body` は 100,000 文字まで（超過は 422）。`title` は任意（**100 文字まで**。超えるとスキーマ検証で 422。サービス層でも 400 `title too long` で止める）。空なら `YYYY-MM-DD-HHMM-memo` を使う。ファイル名は UTF-8 で 200 バイトに切り詰める。
 - 保存先は `00_Inbox/YYYY-MM-DD-<title>.md`。同名があれば `-2`, `-3` …。
 - ファイル名に使えない文字（`/ \ : * ? " < > |`）は `-` に置換。
 - ファイル内容:
@@ -185,8 +185,9 @@ source: vault-web
 本文
 ```
 
-- 処理: ファイル作成 → `git add` → `git commit`（author は `VAULT_GIT_AUTHOR_*`、message `Add inbox note: <title>`）→ `git pull --rebase` → `git push`。
-- push に失敗したら commit は残したまま 502 を返す（次の sync / capture で再 push を試みる）。
+- 処理: ファイル作成 → `git add` → `git commit`（author はその利用者の `VaultConfig.git_author_name` / `git_author_email`、message `Add inbox note: <title>`）→ `git pull --rebase` → `git push`。
+- commit できたノートはその場でキーワード検索の索引に入れる（embedding は次の sync で作る）。
+- push に失敗したら commit は残したまま 502 `{"detail": "the note was committed locally but could not be pushed"}` を返す（次の sync / capture で再 push を試みる）。frontend はこの detail を「サーバーには保存済み・次の同期で送信」と表示し、二重保存を防ぐため入力欄を空にする。
 - **既存ファイルは絶対に上書きしない**。
 
 レスポンス（201）:
@@ -282,7 +283,7 @@ data: {"done": true, "message_id": 34}
    - `read_note(path, offset=0)` … `.md` / `.csv` の本文（frontmatter を除く）を 8,000 字ずつ返す（`total_chars` / `offset` / `text` / `truncated`）。
    - `list_dir(path="")` … ディレクトリ直下のサブディレクトリと `.md` / `.csv` の名前（最大 200 件）。
 3. 不正なパス・存在しないノートは例外にせず、エラーのツール結果（`is_error`）として AI に返す。
-4. 上限: ツールを使えるのは 8 ラウンドまで。経過 150 秒、またはツール出力の合計 60,000 字に達したらツールを打ち切り、ツールを禁止した最終ラウンド（`tool_choice: none`）で必ず回答させる。
+4. 上限: ツールを使えるのは 8 ラウンドまで。ツール出力の合計が 60,000 字に達したとき、またはラウンド（モデルの生成とそのツール実行）を終えた時点で経過が 150 秒以上のときはツールを打ち切り、ツールを禁止した最終ラウンド（`tool_choice: none`）で必ず回答させる。150 秒は実行中のラウンドを中断する時間制限ではないので、応答全体は 150 秒を超えうる。
 
 **イベント**
 
