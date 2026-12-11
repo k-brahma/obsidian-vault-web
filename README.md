@@ -19,6 +19,11 @@ stores a search index on the server, so you can stop using it at any time and yo
 - **Search** – keyword search combined with semantic search (pgvector) using reciprocal rank fusion
 - **Quick capture** – title + body → a new file in `00_Inbox/YYYY-MM-DD-<title>.md`, committed and pushed
 - **AI concierge** – RAG chat (Claude) that cites the notes it used as `[[Note#Heading]]` links; read-only
+- **Read aloud** – an answer can be read aloud with ElevenLabs text-to-speech. Audio is synthesized once per
+  message and kept in private storage, so replaying it costs nothing
+- **Voice conversation** (`/voice`) – talk to the concierge through the ElevenLabs Agents Platform over WebRTC.
+  The agent searches your vault through a webhook tool; the webhook checks a shared secret and a per-session
+  token that decides whose vault is searched. Conversations have a time limit and end after a long silence
 - **Sync** – one button pulls the repository and re-indexes only the files that changed
 - **Multi-tenant, no public sign-up** – accounts are created on the server; each user has an isolated vault configuration, clone and index. Email/password + TOTP MFA
 
@@ -33,7 +38,8 @@ stores a search index on the server, so you can stop using it at any time and yo
 ## Stack
 
 Django 5.2 + Django Ninja · PostgreSQL 15 with pgvector · SvelteKit 5 (Svelte 5) · Docker Compose ·
-Anthropic API (answers) · OpenAI embeddings (`text-embedding-3-small`, optional)
+Anthropic API (answers) · OpenAI embeddings (`text-embedding-3-small`, optional) ·
+ElevenLabs (read aloud and voice conversation, optional)
 
 ## Quick start (development)
 
@@ -68,6 +74,8 @@ Server-wide environment variables:
 | `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` | Answer generation |
 | `OPENAI_API_KEY` | Embeddings. Leave empty to run keyword search only |
 | `FIELD_ENCRYPTION_KEY` | Fernet key used for MFA secrets and deploy keys |
+| `ELEVENLABS_API_KEY` | Read aloud. Leave empty to hide the button |
+| `ELEVENLABS_AGENT_ID`, `VOICE_TOOL_SECRET` | Voice conversation, together with `ELEVENLABS_API_KEY`. Create the agent with `python manage.py setup_voice_agent` |
 
 See `vault-web-core/.env.example` for the full list and `API_CONTRACT.md` for the HTTP API.
 

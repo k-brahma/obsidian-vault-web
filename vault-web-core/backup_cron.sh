@@ -21,7 +21,7 @@ if [ $? -eq 0 ]; then
     
     # List all backups
     echo "Available backups:"
-    ls -lh /home/webapp/vault-web/vault-web-core/backups/*.gz 2>/dev/null | awk '{print "  - " $9 " (" $5 ")"}'
+    ls -lh "$(dirname "$0")"/backups/*.gz 2>/dev/null | awk '{print "  - " $9 " (" $5 ")"}'
 else
     echo "Backup failed!"
     exit 1

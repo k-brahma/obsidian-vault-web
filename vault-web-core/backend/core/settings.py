@@ -27,7 +27,7 @@ SECRET_KEY = config('SECRET_KEY')
 # )
 
 # SECURITY WARNING: don't run with debug turned on in production!
-DEBUG = config('DEBUG', default=True, cast=bool)
+DEBUG = config('DEBUG', default=False, cast=bool)
 
 FIELD_ENCRYPTION_KEY = config('FIELD_ENCRYPTION_KEY', default='')
 FIELD_ENCRYPTION_KEY_FALLBACKS = config(

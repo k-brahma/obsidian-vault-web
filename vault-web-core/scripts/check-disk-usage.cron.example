@@ -6,4 +6,4 @@
 #
 # Recommended schedule: every 5 minutes.
 #
-7 * * * * /home/webapp/vault-web/vault-web-core/scripts/check-disk-usage.sh >> /home/webapp/vault-web/vault-web-core/disk-monitor.log 2>&1
+7 * * * * /srv/obsidian-vault-web/vault-web-core/scripts/check-disk-usage.sh >> /srv/obsidian-vault-web/vault-web-core/disk-monitor.log 2>&1

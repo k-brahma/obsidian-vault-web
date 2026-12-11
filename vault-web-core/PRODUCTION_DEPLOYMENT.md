@@ -11,7 +11,7 @@
 ## 配置
 
 ```
-/home/webapp/obsidian-vault-web/
+/srv/obsidian-vault-web/
 └── vault-web-core/
     ├── .env                        # 本番値
     ├── docker-compose.yml
@@ -59,7 +59,7 @@ Cloudflare 側では R2 の S3 API token を作成し、権限は Object Read & 
 1. リポジトリを配置する
 2. ビルドして起動する（共有 proxy 構成）
    ```bash
-   cd /home/webapp/obsidian-vault-web/vault-web-core
+   cd /srv/obsidian-vault-web/vault-web-core
    docker compose -f docker-compose.yml -f docker-compose.proxy.yml up -d --build
    ```
    `docker-compose.proxy.yml` では backend 起動時に `python manage.py migrate --noinput`

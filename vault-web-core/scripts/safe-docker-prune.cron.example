@@ -6,4 +6,4 @@
 #
 # Recommended schedule: daily at 03:17 JST.
 #
-17 3 * * * /home/webapp/vault-web/vault-web-core/scripts/safe-docker-prune.sh >> /home/webapp/vault-web/vault-web-core/docker-prune.log 2>&1
+17 3 * * * /srv/obsidian-vault-web/vault-web-core/scripts/safe-docker-prune.sh >> /srv/obsidian-vault-web/vault-web-core/docker-prune.log 2>&1
