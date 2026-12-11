@@ -262,7 +262,9 @@ vault-web/
 
 ### 同期とインデックス
 
-- `POST /api/vault/sync/`: `git fetch` → `pull --ff-only` → `content_hash` が変わった `.md` / `.csv` だけ再チャンク・再 embedding。消えたファイルは `Note` を削除。同時実行は 1 本（ロック）
+- `POST /api/vault/sync/`: `git fetch` → `pull --ff-only` → 前回の同期で記録した `SyncState.head_commit` からの差分のうち、`content_hash` が変わった `.md` / `.csv` だけ再チャンク・再 embedding。消えたファイルは `Note` を削除。同時実行は 1 本（ロック）
+- embedding が欠けたチャンク（API 障害・キー未設定・`--no-embed`）は、同期のたびに 500 件まで、フルインデックスでは全件を埋め直す
+- クイックメモは commit 後すぐにキーワード検索の索引へ入れる（embedding は次の同期で作る）
 - 初回のフルインデックスは管理コマンド `python manage.py reindex_vault --user <email>`（`--no-embed` で embedding をスキップ）
 - embedding は OpenAI `text-embedding-3-small`。`OPENAI_API_KEY` が空なら embedding を作らず、検索はキーワードのみで動く
 - 検索はキーワード（本文・タイトルの AND 部分一致、関連度順、日付は表記揺れを吸収）と意味検索（cosine）をチャンク単位の RRF で融合。結果はチャンク単位で、CSV はヒットした行チャンクをすべて、Markdown は 1 ノート 2 チャンクまで返す（API_CONTRACT §3）

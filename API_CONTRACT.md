@@ -39,7 +39,7 @@ backend（Django Ninja）と frontend（SvelteKit）を別々に作るための�
 
 ### `POST /api/vault/sync/`
 
-`git fetch` + `pull --ff-only`（または rebase）→ 変更のあった `.md` / `.csv` だけ再インデックス。同期処理は同時に 1 本だけ（ロック中は 409）。
+`git fetch` + `pull --ff-only`（または rebase）→ 前回の同期で記録した commit（`head_commit`）から現在の HEAD までに変更のあった `.md` / `.csv` だけ再インデックス（記録が無い・clone に無いときはフルインデックス）。あわせて、以前に embedding を作れなかったチャンクを 1 回あたり 500 件まで埋める（`embedded_chunks` に含む）。同期処理は同時に 1 本だけ（ロック中は 409）。
 
 ```json
 {
@@ -186,6 +186,7 @@ source: vault-web
 ```
 
 - 処理: ファイル作成 → `git add` → `git commit`（author は `VAULT_GIT_AUTHOR_*`、message `Add inbox note: <title>`）→ `git pull --rebase` → `git push`。
+- commit できたノートはその場でキーワード検索の索引に入れる（embedding は次の sync で作る）。
 - push に失敗したら commit は残したまま 502 を返す（次の sync / capture で再 push を試みる）。
 - **既存ファイルは絶対に上書きしない**。
 

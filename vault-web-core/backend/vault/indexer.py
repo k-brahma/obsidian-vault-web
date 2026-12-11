@@ -26,6 +26,9 @@ logger = logging.getLogger('vault')
 #: 1 チャンクの目安上限（文字数）。超えたら段落境界で分割する。
 MAX_CHUNK_CHARS = 1500
 
+#: 1 回の sync で埋め直す embedding 未設定チャンクの上限（同期を長引かせないため）。
+MAX_BACKFILL_CHUNKS = 500
+
 HEADING_RE = re.compile(r'^(#{1,6})\s+(.*)$')
 WIKILINK_RE = re.compile(r'\[\[([^\[\]]+?)\]\]')
 FENCE_RE = re.compile(r'^\s*(```|~~~)')
@@ -246,6 +249,28 @@ def _embed_pending(note_ids: list[int]) -> int:
     pending = list(
         NoteChunk.objects.filter(note_id__in=note_ids, embedding__isnull=True).order_by('id')
     )
+    return _embed_chunks(pending)
+
+
+def _embed_missing(user, limit: int = MAX_BACKFILL_CHUNKS) -> int:
+    """そのユーザーの embedding 未設定チャンクを、古い順に ``limit`` 件まで埋める。
+
+    以前の実行で embedding を作れなかったチャンク（API 障害・キー未設定・
+    ``--no-embed``）は本文が変わらない限り差分に乗らないため、sync のたびに
+    ここで少しずつ補う。
+
+    :return: 実際に embedding を書き込んだチャンク数。
+    """
+    if not embedding_enabled():
+        return 0
+    pending = list(
+        NoteChunk.objects.filter(note__user=user, embedding__isnull=True).order_by('id')[:limit]
+    )
+    return _embed_chunks(pending)
+
+
+def _embed_chunks(pending: list[NoteChunk]) -> int:
+    """渡されたチャンクに embedding を書き込み、書けた件数を返す。"""
     if not pending:
         return 0
 
@@ -265,9 +290,9 @@ def _embed_pending(note_ids: list[int]) -> int:
 def index_paths(service, paths, *, embed: bool = True) -> dict:
     """指定パスを読み込んで、そのユーザーのインデックスを更新する。
 
-    ``content_hash`` が既存の ``Note`` と同じものはチャンク再生成も embedding も
-    せずスキップする（差分同期を安価にするため）。読めなくなったパスは
-    ``Note`` ごと削除する。
+    ``content_hash`` が既存の ``Note`` と同じものはチャンクを作り直さずスキップする
+    （差分同期を安価にするため）。ただし embedding が欠けているチャンクがあれば
+    それだけは埋める。読めなくなったパスは ``Note`` ごと削除する。
 
     :param service: 対象ユーザーの :class:`~vault.services.VaultService`。
         ``Note`` の絞り込みはすべて ``service.user`` で行う。
@@ -277,9 +302,12 @@ def index_paths(service, paths, *, embed: bool = True) -> dict:
     """
     user = service.user
     paths = list(paths)
-    existing = dict(
-        Note.objects.filter(user=user, path__in=paths).values_list('path', 'content_hash')
-    )
+    existing = {
+        path: (content_hash, note_id)
+        for path, content_hash, note_id in Note.objects.filter(
+            user=user, path__in=paths
+        ).values_list('path', 'content_hash', 'id')
+    }
 
     indexed = 0
     skipped = 0
@@ -297,8 +325,11 @@ def index_paths(service, paths, *, embed: bool = True) -> dict:
             logger.warning('failed to read note during indexing (path=%s)', path)
             continue
 
-        if existing.get(path) == data['content_hash']:
+        known = existing.get(path)
+        if known and known[0] == data['content_hash']:
             skipped += 1
+            # 本文は同じでも、前回 embedding を作れなかったチャンクは埋め直す
+            touched_note_ids.append(known[1])
             continue
 
         note = _upsert_note(user, path, data)
@@ -399,6 +430,10 @@ def sync_and_index(service, *, embed: bool = True) -> dict:
             changed, removed = service.changed_note_paths(before, pull_result['after'])
             result = incremental_reindex(service, changed, removed, embed=embed)
             changed_count = len(changed) + len(removed)
+            # 差分に乗らない既存ノートの embedding 欠けを補う（フルインデックスは
+            # index_paths が全ノート分を補うので不要）
+            if embed:
+                result['embedded_chunks'] += _embed_missing(user)
 
         head_commit, head_committed_at = service.head_info()
         now = timezone.now()

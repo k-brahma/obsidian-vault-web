@@ -34,6 +34,24 @@ def fake_embeddings(monkeypatch, settings):
     return _fake_embed
 
 
+@pytest.fixture
+def flaky_embeddings(monkeypatch, settings):
+    """最初の 1 回だけ embedding 生成に失敗する（API 障害・キー未設定を想定）。"""
+    settings.OPENAI_API_KEY = 'test-key'
+    dimensions = settings.OPENAI_EMBEDDING_DIMENSIONS
+    calls = {'count': 0}
+
+    def _flaky_embed(texts):
+        calls['count'] += 1
+        if calls['count'] == 1:
+            return [None for _ in texts]
+        return [[0.01] * dimensions for _ in texts]
+
+    monkeypatch.setattr(indexer, 'embed_texts', _flaky_embed)
+    monkeypatch.setattr(indexer, 'embedding_enabled', lambda: True)
+    return calls
+
+
 class TestIndexerChunkNote:
     def test_splits_by_heading_and_keeps_heading_out_of_content(self):
         """見出しごとに分割し、見出し行は content に含めないことを確認する。"""
@@ -269,6 +287,24 @@ class TestIndexerIndexPaths:
         assert NoteChunk.objects.filter(embedding__isnull=False).count() == 0
 
 
+class TestIndexerEmbedMissing:
+    def test_fills_only_own_chunks_up_to_the_limit(self, service, other_user, fake_embeddings):
+        """自分の embedding 欠けチャンクだけを、上限件数まで埋めることを確認する。"""
+        index_paths(service, ['40_Knowledge/sample.md'], embed=False)
+        other_note = Note.objects.create(
+            user=other_user, path='x.md', title='x', content_hash='x'
+        )
+        NoteChunk.objects.create(note=other_note, ordinal=0, content='他人のチャンク')
+
+        filled = indexer._embed_missing(service.user, limit=2)
+
+        assert filled == 2
+        assert NoteChunk.objects.filter(
+            note__user=service.user, embedding__isnull=True
+        ).count() == 1
+        assert NoteChunk.objects.get(note=other_note).embedding is None
+
+
 class TestIndexerFullReindex:
     def test_indexes_all_notes_excluding_excluded_dirs(self, service):
         """対象ノートを全部入れ、除外ディレクトリを入れないことを確認する。"""
@@ -295,6 +331,17 @@ class TestIndexerFullReindex:
         full_reindex(service, embed=False)
 
         assert SyncState.load(service.user).last_indexed_at is not None
+
+    def test_fills_embeddings_missing_from_an_earlier_run(self, service, flaky_embeddings):
+        """前回 embedding に失敗したチャンクを、本文が同じでも埋め直すことを確認する。"""
+        full_reindex(service, embed=True)
+        assert NoteChunk.objects.filter(embedding__isnull=True).exists()
+
+        result = full_reindex(service, embed=True)
+
+        assert result['indexed'] == 0
+        assert result['embedded_chunks'] > 0
+        assert not NoteChunk.objects.filter(embedding__isnull=True).exists()
 
 
 class TestIndexerIncrementalReindex:
@@ -340,6 +387,17 @@ class TestIndexerSyncAndIndex:
     def test_reports_duration(self, service):
         """duration_ms を返すことを確認する。"""
         assert sync_and_index(service, embed=False)['duration_ms'] >= 0
+
+    def test_fills_embeddings_missing_from_an_earlier_sync(self, service, flaky_embeddings):
+        """前回 sync で embedding に失敗したチャンクを、変更の無い sync で埋めることを確認する。"""
+        sync_and_index(service, embed=True)
+        assert NoteChunk.objects.filter(embedding__isnull=True).exists()
+
+        result = sync_and_index(service, embed=True)
+
+        assert result['changed'] == 0
+        assert result['embedded_chunks'] > 0
+        assert not NoteChunk.objects.filter(embedding__isnull=True).exists()
 
     def test_indexes_note_captured_between_syncs(self, service):
         """sync → Web からのメモ → sync で、メモが索引に入ることを確認する。
