@@ -1,6 +1,6 @@
 # obsidian-vault-web Guide
 
-Git リポジトリに置いた Obsidian vault を、PC がなくてもスマホ・iPad のブラウザから使うための単一ユーザー向け Web アプリ。
+Git リポジトリに置いた Obsidian vault を、PC がなくてもスマホ・iPad のブラウザから使うための Web アプリ。マルチテナントで、利用者ごとに vault の接続設定・clone・索引が分かれる（公開登録はなく、利用者はサーバ側で作る）。
 ツリー閲覧 → キーワード検索 → `00_Inbox/` へのクイックメモ（commit・push）→ vault を根拠にした AI 相談（RAG、SSE ストリーミング）を提供する。
 
 **このリポジトリのコード・ドキュメント・commit メッセージに、vault の中身（人名・案件名・ノート本文）を書かないこと。**
@@ -70,7 +70,7 @@ API の取り決めは **`API_CONTRACT.md`** が正本。backend / frontend を�
    - Email: コンソール出力 (console backend)
    - Debug: True
 
-**違反した場合、ユーザーは激怒する。必ず守れ！**
+この規則は必ず守ること。
 
 ## Ports (local-ports stack)
 
@@ -127,7 +127,7 @@ docker system prune -af --volumes
 
 `go ahead` や `implement` のような実装着手の指示は、コード変更と検証の許可を意味するだけであり、commit/push の許可を含まない。
 
-**vault リポジトリへの push は、アプリの `VaultService` 経由で `VAULT_BRANCH` にだけ行う。** 開発中に vault の `main` へ push しない。
+**vault リポジトリへの push は、アプリの `VaultService` 経由で、その利用者の `VaultConfig.branch` にだけ行う。** 開発中に vault の `main` へ push しない。
 
 ## Nginx Restart Rule (Production)
 
@@ -274,7 +274,7 @@ vault-web/
 
 | 機能 | エンドポイント | 備考 |
 |---|---|---|
-| AI 相談（RAG） | `POST /api/vault/chat/threads/{id}/messages/` | SSE。最初の検索結果を手がかりに、AI が読み取り専用ツール（`search_vault` / `read_note` / `list_dir`）で必要なだけ調べてから答える（8 ラウンド・150 秒・ツール出力 6 万字で打ち切り）。イベントは `sources` → `tool` / `delta` → `sources`（AI が見た根拠をまとめたもの。これを保存）→ `done`（API_CONTRACT §5）。読むだけ（副作用なし） |
+| AI 相談（RAG） | `POST /api/vault/chat/threads/{id}/messages/` | SSE。最初の検索結果を手がかりに、AI が読み取り専用ツール（`search_vault` / `read_note` / `list_dir`）で必要なだけ調べてから答える（ツールは 8 ラウンドまで。ツール出力が計 6 万字に達するか、ラウンドの終わりに経過が 150 秒を超えていたら、次はツールなしの最終回答にする。実行中のラウンドは途中で止めないので、応答全体は 150 秒を超えうる）。イベントは `sources` → `tool` / `delta` → `sources`（AI が見た根拠をまとめたもの。これを保存）→ `done`（API_CONTRACT §5）。読むだけ（副作用なし） |
 | 読み上げ（TTS） | `POST /api/vault/chat/threads/{id}/messages/{message_id}/speech/` | ElevenLabs。発言ごとに 1 回だけ合成し `ChatMessage.audio`（非公開ストレージ）に保存、以後はそれを返す。`ELEVENLABS_API_KEY` が空なら無効 |
 | 残クレジット | `GET /api/vault/voice/credits/` | ElevenLabs の `GET /v1/user/subscription` をその場で読み、`tier` / `used` / `limit` / `remaining` / `resets_at` を返す。**キャッシュしない**（会話直後に「今ので何クレジット減ったか」を見るため、古い値を返さない）。値はサーバの `ELEVENLABS_API_KEY` の枠なので全利用者に同じ。vault 未設定でも返す。レート制限は `THROTTLE_VAULT_CREDITS_RATE`（PROD 既定 `30/m`） |
 | 音声対話 | `POST /api/vault/voice/sessions/` + `POST /api/vault/voice/tools/search/` | ElevenLabs Agents（Conversational AI）。音声認識・回答生成・発話は Agent 側。backend は接続トークンの発行と、Agent の検索ツールの Webhook だけを担う。3 つの設定（`ELEVENLABS_API_KEY` / `ELEVENLABS_AGENT_ID` / `VOICE_TOOL_SECRET`）がそろって有効。会話は分単位の課金なので、「中断」は接続を切り、利用者の無音が `VOICE_SILENCE_END_CALL_SECONDS` 秒続いたら Agent 側で会話を終える（API_CONTRACT §5b） |
@@ -283,7 +283,7 @@ system prompt は `core/ai_prompts/templates/vault/concierge_system.txt`。根�
 
 音声対話（`vault/voice_service.py`）の backend の責務は 2 つだけ。(1) API キーをブラウザに出さないための会話トークン取得、(2) Agent が「vault を検索する」ツールを呼んだときの Webhook。Webhook には JWT が付かないので、共有秘密ヘッダ `X-Vault-Tool-Secret` で**呼び出し元が ElevenLabs であること**を、使い捨ての `vault_session`（`vault.VoiceSession`、既定 30 分で失効）で**誰の vault か**を決める。検索は AI 相談と同じハイブリッド検索で、結果は `speech_text` で読み上げ向けに整える。Agent・検索ツール・workspace secret は `manage.py setup_voice_agent` で作る（system prompt は `core/ai_prompts/templates/vault/voice_agent_system.txt`）。ElevenLabs の workspace 管理 API は `vault/elevenlabs_admin.py` に閉じている。
 
-読み上げ（`vault/speech_service.py`）は Markdown を平文にしてから ElevenLabs に渡す（wikilink はノート名だけ、コードブロックは読まない、記号は除去、`ELEVENLABS_MAX_CHARS` で文末切り）。声は `ELEVENLABS_VOICE_ID`（既定は無料プランでも使える premade の "Sarah"。日本語ネイティブのライブラリ音声 "Aya" などは有料プランが要る）で、言語はモデル（`ELEVENLABS_MODEL_ID`、既定 `eleven_flash_v2_5`）が担う。音声ファイルは `STORAGES['vault_audio']`（`vault/storage.py`、既定 `MEDIA_ROOT/private/`）に置き、URL では配信しない（DEBUG の media 配信からも除外、`core/urls.py`）。本番で R2 / S3 に置くときはこのエイリアスの BACKEND を差し替える。
+読み上げ（`vault/speech_service.py`）は Markdown を平文にしてから ElevenLabs に渡す（wikilink はノート名だけ、コードブロックは読まない、記号は除去、`ELEVENLABS_MAX_CHARS` で文末切り）。声は `ELEVENLABS_VOICE_ID`（既定は無料プランでも使える premade の "Jessica"。日本語ネイティブのライブラリ音声 "Aya" などは有料プランが要る）で、言語はモデル（`ELEVENLABS_MODEL_ID`、既定 `eleven_v3`）が担う。音声ファイルは `STORAGES['vault_audio']`（`vault/storage.py`、既定 `MEDIA_ROOT/private/`）に置き、URL では配信しない（DEBUG の media 配信からも除外、`core/urls.py`）。本番で R2 / S3 に置くときはこのエイリアスの BACKEND を差し替える。
 
 ### 画面構成
 
